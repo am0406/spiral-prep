@@ -1,7 +1,7 @@
 MIT License
 
 Copyright (c) 2026 am0406
-patch_grower/, crossings/ and normal_grids/ are changed or rewritten parts of ScrollPrize/villa, Copyright (c) 2024 Vesuvius Challenge, MIT License
+patch_grower/ and crossings/ include changed or rewritten parts of ScrollPrize/villa (spiral-fitting), Copyright (c) 2024 Vesuvius Challenge, MIT License
 patch_grower/cpp/grow_track_graph/lsqr.hpp follows scipy's LSQR (BSD 3-Clause, notice in the file)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
