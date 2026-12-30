@@ -11,7 +11,7 @@ The spiral fit unrolls a scroll from small patches of papyrus surface. This repo
 
 | Scroll | Scan | Patches | Area | Tracked surface covered |
 |---|---|---:|---:|---:|
-| PHerc. 0800 | 20250521135224 (8.640 um) | 13,681 | 2,368 cm² | 44 % |
+| PHerc. 0800 | 20250521135224 (8.640 um) | 14,747 | 2,533 cm² | 46 % |
 | PHerc. 0826 | 20250821151701 (9.362 um) | 7,115 | 1,687 cm² | 50 % |
 
 Area counts overlaps more than once. The goal is 70 % for each scroll.
