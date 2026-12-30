@@ -1,4 +1,6 @@
-crossings/crossings
-vc_spiral/
+*.pyc
 __pycache__/
+crossings/crossings
+env/
 try/out*/
+vc_spiral/
