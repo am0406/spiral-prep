@@ -6,7 +6,7 @@ The spiral fit unrolls a scroll from small patches of papyrus surface. This repo
 
 - The patches come from **villa's default grower**. This version is faster, but the method and the settings are villa's.
 - They were **scored against ATLAS-15k patches, which were also made by a program**. The scores compare one set with another. They are not error rates.
-- They have **not been tested in a finished spiral fit** yet. [fit_test/](fit_test/README.md) has a notebook for that, with the rule written before the first run.
+- **In the one spiral fit tested, they made the result worse**: 46.3 % of the held-out points landed on the wrong fitted surface with the patches, 40.2 % without (PHerc. 0826, slices 8500 to 9500, rule written first). The reason isn't known yet. Test them on your own band before you rely on them. Details: [fit_test/](fit_test/README.md).
 - Each patch is marked **early** or **late**. Early patches were made while less than 30 % of the tracked surface was covered. If you want the safer ones, take only the `early_*` files. The difference is small: 1.9 % (early) against 2.1 % (late) wrong pairs on PHerc. 0800, 3.1 against 3.3 % on PHerc. 0826.
 - They cover whole scrolls, including the part the team keeps back to judge the 3D ink prize (the highest third of each Grand Prize scroll). **Don't use patches from there to train an ink model for that prize.**
 
