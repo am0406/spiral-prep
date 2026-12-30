@@ -78,6 +78,25 @@ Against the much smaller set that the same authors cleaned, there is no clear di
 
 **Inside the set.** villa's own overlap check (`vc_object_links --link-surface-overlaps`) links 4,710 overlapping pairs of the PHerc. 0826 patches and rejects 156 pairs (3 %) because they conflict.
 
-Later patches fill the harder places, so the share of wrong pairs grows with coverage: on PHerc. 0826, in the order they were made and in six equal parts, 1.95, 2.72, 4.36, 3.23, 2.43 and 4.40 %.
+
+
+**By coverage step.** Written before the scores: steps of 10 points of coverage; only the patches made in that step; the same places for both sets; a scroll is grown further only if its newest step (joined with the one before until there are at least 100 shared places) has the upper end of the 95 % range below 0.
+
+| PHerc. 0800, covered | New patches | Wrong pairs, all places | Shared places | Ours | December 28 | 95 % range of the difference |
+|---|---:|---:|---:|---:|---:|---|
+| 0 to 10 % | 2,088 | 1.83 % | 132 | 2.93 % | 4.48 % | −3.09 to +0.00 |
+| 10 to 20 % | 2,879 | 2.10 % | 159 | 2.87 % | 5.40 % | −4.00 to −1.05 |
+| 20 to 30 % | 3,023 | 1.63 % | 172 | 2.27 % | 5.39 % | −4.33 to −1.92 |
+| 30 to 40 % | 3,915 | 2.27 % | 211 | 3.35 % | 5.52 % | −3.62 to −0.86 |
+
+| PHerc. 0826, covered | New patches | Wrong pairs, all places | Shared places | Ours | December 28 | 95 % range of the difference |
+|---|---:|---:|---:|---:|---:|---|
+| 0 to 10 % | 1,025 | 2.09 % | 49 | 1.72 % | 6.33 % | −7.74 to −2.15 |
+| 10 to 20 % | 1,131 | 2.57 % | 56 | 2.23 % | 5.86 % | −5.90 to −1.37 |
+| 20 to 30 % | 1,169 | 4.47 % | 47 | 6.85 % | 4.63 % | −1.51 to +6.56 |
+| 30 to 40 % | 1,653 | 2.75 % | 81 | 2.57 % | 4.56 % | −3.74 to −0.42 |
+| 40 to 50 % | 2,149 | 3.68 % | 94 | 3.64 % | 4.76 % | −3.07 to +1.22 |
+
+PHerc. 0826 was stopped at 50 %: over its last steps the lead was no longer certain (3.2 against 4.6 %, 95 % range of the difference −2.6 to +0.1). PHerc. 0800 still has a clear lead at 40 % (3.4 against 5.5 %, −3.6 to −0.9) and is being grown further.
 
 **What wrong pairs are.** In trial patches on PHerc. 0211 (against an area finished by hand) and PHerc. 0826 (against ATLAS), most wrong places were offsets of 6 to 15 voxels inside one sheet, of the patch or of the reference. Real changes to another sheet happened in about 0.3 to 2 % of those patches.

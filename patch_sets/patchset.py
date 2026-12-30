@@ -2,17 +2,20 @@
 """Small files for large sets of surface patches.
 
   patchset.py unpack SET.patches [SET2.patches ...] FOLDER      write villa's tifxyz folders (x.tif, y.tif, z.tif, meta.json)
+                                                                every meta.json says how much was already covered when the patch was made
   patchset.py info   SET.patches [SET2.patches ...]             what is inside
   patchset.py pack   FOLDER OUT.patches [KEY=VALUE ...]         pack a folder of tifxyz patches; give voxel_um=... for the right area in cm2
                                                                 (villa's tool always counts with 9.6 um)
 
+Files named early_* hold patches made while less than 30 % of the tracked surface was covered, files named late_* the ones made after that.
+To take only the early ones, unpack only those files.
 Coordinates are full-resolution voxels of the scan named in the header, rounded to 1/16 voxel (0.6 um).
 Unpacking needs numpy and OpenCV (or tifffile); load() alone needs only numpy.
 """
 import glob, json, lzma, os, struct, sys
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
-MAGIC, Q = b'PATCHSET2\n', 16
+MAGIC, Q, EARLY = b'PATCHSET2\n', 16, .30
 
 def _read(p):
     try: import cv2; return cv2.imread(p, cv2.IMREAD_UNCHANGED)
@@ -58,10 +61,10 @@ def load(path):
 def unpack(path, folder):
     h, P = load(path)
     def one(a):
-        (v, g), seed, area = a; n = f'{h.get("scroll", "patch")}_seed{seed}'; d = f'{folder}/{n}.tifxyz'; os.makedirs(d, exist_ok=True); w = g[:, v]
+        (v, g), seed, area, cov = a; n = f'{h.get("scroll", "patch")}_seed{seed}'; d = f'{folder}/{n}.tifxyz'; os.makedirs(d, exist_ok=True); w = g[:, v]
         for c, t in zip('xyz', g): _write(f'{d}/{c}.tif', t)
-        json.dump(dict(type='seg', format='tifxyz', uuid=n, scale=h['scale'], bbox=[w.min(1).tolist(), w.max(1).tolist()], area_cm2=area, seed_track_row=seed, **{k: h[k] for k in ('scroll', 'volume', 'voxel_um', 'made_with') if k in h}), open(f'{d}/meta.json', 'w'), indent=1)
-    with ThreadPoolExecutor(8) as ex: list(ex.map(one, zip(P, h['seed_track_row'], h['area_cm2'])))
+        json.dump(dict(type='seg', format='tifxyz', uuid=n, scale=h['scale'], bbox=[w.min(1).tolist(), w.max(1).tolist()], area_cm2=area, seed_track_row=seed, **({} if cov is None else dict(covered_before=cov, made='early' if cov < EARLY else 'late')), **{k: h[k] for k in ('scroll', 'volume', 'voxel_um', 'made_with') if k in h}), open(f'{d}/meta.json', 'w'), indent=1)
+    with ThreadPoolExecutor(8) as ex: list(ex.map(one, zip(P, h['seed_track_row'], h['area_cm2'], h.get('covered_before') or [None] * len(P))))
     return len(P)
 
 if __name__ == '__main__':

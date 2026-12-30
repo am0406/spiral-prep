@@ -6,15 +6,16 @@ The spiral fit unrolls a scroll from small patches of papyrus surface. This repo
 
 - The patches come from **villa's default grower**. This version is faster, but the method and the settings are villa's.
 - They were **scored against ATLAS-15k patches, which were also made by a program**. The scores compare one set with another. They are not error rates.
-- They have **not been tested in a spiral fit** yet. That needs a graphics card, which I don't have.
+- They have **not been tested in a finished spiral fit** yet. [fit_test/](fit_test/README.md) has a notebook for that, with the rule written before the first run.
+- Each patch is marked **early** or **late**. Early patches were made while less than 30 % of the tracked surface was covered. If you want the safer ones, take only the `early_*` files. The difference is small: 1.9 % (early) against 2.3 % (late) wrong pairs on PHerc. 0800, 3.1 against 3.3 % on PHerc. 0826.
 - They cover whole scrolls, including the part the team keeps back to judge the 3D ink prize (the highest third of each Grand Prize scroll). **Don't use patches from there to train an ink model for that prize.**
 
-| Scroll | Scan | Patches | Area | Tracked surface covered |
-|---|---|---:|---:|---:|
-| PHerc. 0800 | 20250521135224 (8.640 um) | 15,776 | 2,690 cm² | 48 % |
-| PHerc. 0826 | 20250821151701 (9.362 um) | 7,115 | 1,687 cm² | 50 % |
+| Scroll | Scan | Patches | Early, late | Area | Tracked surface covered |
+|---|---|---:|---:|---:|---:|
+| PHerc. 0800 | 20250521135224 (8.640 um) | 15,776 | 7,990, 7,786 | 2,690 cm² | 48 % |
+| PHerc. 0826 | 20250821151701 (9.362 um) | 7,115 | 3,313, 3,802 | 1,687 cm² | 50 % |
 
-Area counts overlaps more than once. The goal is 70 % for each scroll.
+Area counts overlaps more than once. Early = made while less than 30 % was covered.
 
 ## How good are they?
 
@@ -24,7 +25,19 @@ Each set is compared with ATLAS-15k patches, which were also made by a program. 
 
 **PHerc. 0800 was a one-time test.** The rule was written down before its ATLAS patches were opened: where both sets reach the same ATLAS patch, these patches must have a smaller share of wrong pairs than the [traced sheets of December 28](https://huggingface.co/datasets/ROSSAAT/herculaneum-traced-sheets), with 95 % certainty. **They passed**: 2.8 against 5.2 % at 368 places, 95 % range of the difference −3.3 to −1.6 points. PHerc. 0826 was used while building (3.7 against 5.3 % at 233 places, 95 % range of the difference −2.8 to −0.4 points).
 
-Against the much smaller set that the same authors cleaned, there is no clear difference on either scroll (3.1 against 4.9 % and 5.0 against 3.7 %). With half of each patch moved on purpose, the share rises to 26 %, so the measure does notice jumps. The PHerc. 0800 score belongs to the 6,884 patches that existed at the time of the test (27 % covered). Later patches fill harder places and can be a little worse.
+Against the much smaller set that the same authors cleaned, there is no clear difference on either scroll (3.1 against 4.9 % and 5.0 against 3.7 %). With half of each patch moved on purpose, the share rises to 26 %, so the measure does notice jumps. The PHerc. 0800 score belongs to the 6,884 patches that existed at the time of the test (27 % covered).
+
+**Does quality drop as more is covered?** Both scrolls were scored again for every 10 points of coverage, against the December 28 sheets at the same places. The rule was written first: if the newest step no longer shows a clear lead, that scroll isn't grown further.
+
+| Covered | PHerc. 0800: ours, theirs | PHerc. 0826: ours, theirs |
+|---|---:|---:|
+| 0 to 10 % | 2.9, 4.5 % | 1.7, 6.3 % |
+| 10 to 20 % | 2.9, 5.4 % | 2.2, 5.9 % |
+| 20 to 30 % | 2.3, 5.4 % | 6.8, 4.6 % |
+| 30 to 40 % | 3.4, 5.5 % | 2.6, 4.6 % |
+| 40 to 50 % | not grown | 3.6, 4.8 % |
+
+PHerc. 0826 was stopped at 50 %: over its last steps the lead was no longer certain (3.2 against 4.6 %, 95 % range of the difference −2.6 to +0.1). PHerc. 0800 still has a clear lead at 40 % (3.4 against 5.5 %, −3.6 to −0.9) and is being grown further.
 
 ![One scan slice of PHerc. 0826 with the patches of three sets drawn on it](pictures/cross_section.png)
 
@@ -52,11 +65,11 @@ The patch sets here were made from the tracks that the team published, not from 
 ## Use the patches
 
 ```sh
-python patch_sets/patchset.py unpack patch_sets/PHerc0826/*.patches FOLDER
+python patch_sets/patchset.py unpack patch_sets/PHerc0826/early_*.patches FOLDER      # or *.patches for all of them
 vc_object_ingest --db NEW.vcobj --author YOU --derive-uuids $(uuidgen) --volume-uuid 20250821151701 --scale-factor 1 --surface FOLDER
 ```
 
-The first command writes villa's tifxyz folders. The second is villa's own import tool; it puts all of them into an object store, which is what the spiral fit reads. It took all 7,115 patches of PHerc. 0826 without a problem.
+The first command writes villa's tifxyz folders; each `meta.json` says how much was already covered when the patch was made. The second is villa's own import tool; it puts all of them into an object store, which is what the spiral fit reads. It took all 7,115 patches of PHerc. 0826 without a problem.
 
 The packed files are small (about 8 kB per cm²) because coordinates are rounded to 1/16 voxel, 0.6 micrometres.
 
