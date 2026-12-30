@@ -13,7 +13,7 @@ villa has two kinds of licence. Most of it is MIT. The folder `volume-cartograph
 | `patch_sets/*.py`, `try/*.py`, `build.py` | written for this repository | MIT |
 | `patch_sets/PHerc*/`, `try/predictions.zarr`, `try/villa/` | Vesuvius Challenge data (scans, surface tracks) | CC BY-NC 4.0 |
 
-The programs call these packages, which you install yourself: numpy, scipy, nanobind, threadpoolctl and tifffile (BSD), zarr and numcodecs (MIT), OpenCV (Apache 2.0), and libigl (MPL 2.0; its GPL part, `igl.copyleft`, isn't used). villa's own grower already uses libigl. Kimimaro (GPL) isn't used.
+The programs call these packages, which you install yourself: numpy, scipy, nanobind, threadpoolctl and tifffile (BSD), zarr and numcodecs (MIT), OpenCV and rustworkx (Apache 2.0), and libigl (MPL 2.0; its GPL part, `igl.copyleft`, isn't used). villa's own grower already uses libigl. Kimimaro (GPL) isn't used.
 
 ## How copied code was looked for
 

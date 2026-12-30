@@ -6,14 +6,15 @@ Before a spiral fit can unroll a scroll, villa finds surface tracks, works out w
 |---|---:|---:|---|
 | `grow_track_graph.py`, 48 random starts on PHerc. 0826 | 133 s, 0.40 GB | **23 s**, 0.21 GB | Same patches and outlines. No point moves more than 0.15 voxel |
 | the same, 24 random starts on PHerc. 0211 (larger patches) | 131 s, 0.28 GB | **33 s**, 0.22 GB | Same patches and outlines |
-| `build_track_crossings.py`, all of PHerc. 0009B | 9.1 s, 1.32 GB, 0.76 GB of temporary files | **4.5 s**, 0.52 GB, none | Yes, byte for byte |
-| `extract_surface_tracks.py` on the processor, 16 slabs of PHerc. 0826 | 181 s | **14.5 s** | **No.** About 90 % of the tracks are identical |
+| the same, 300 random starts on PHerc. 0800 | 102 s | **26 s** | Same patches and outlines |
+| `build_track_crossings.py`, the team's tracks of PHerc. 0009B (38 million points) | 4.4 s, 1.32 GB, 0.76 GB of temporary files | **1.7 s**, 0.52 GB, none | Yes, byte for byte |
+| `extract_surface_tracks.py` on the processor, 192 slices of PHerc. 0826, 4 cores | 295 s | **37 s** | **No.** About 86 % of the tracks are identical (76 to 90 % on other pieces) |
 
-With `--qhull-triangulation` the grower's patches are the same byte for byte too; the gain is then 3.9x and 2.5x. [RESULTS.md](RESULTS.md) says how everything was measured. `villa_patches/patch_grower.patch` is the grower as a patch for villa.
+With `--qhull-triangulation` the grower's patches are the same byte for byte too; the gain is then 3.9x on PHerc. 0826 and 2.5x on PHerc. 0211. [RESULTS.md](RESULTS.md) says how everything was measured. `villa_patches/patch_grower.patch` is the grower as a patch for villa.
 
 ## Run them
 
-You need Python, a C++ compiler and a copy of villa.
+You need Python 3.11 or newer, a C++ compiler and a copy of villa.
 
 ```sh
 pip install -r requirements.txt
@@ -25,13 +26,13 @@ python crossings/make_crossings.py TRACKS.dbm.vctracks TRACKS.dbm.crossings.npz 
 python tracks/extract_tracks.py --help       # only if the team has no tracks for your scroll
 ```
 
-The team publishes tracks for many scrolls at `dl.ash2txt.org/datasets/spiral_datasets`.
+The team publishes tracks for many scrolls at `dl.ash2txt.org/datasets/spiral_datasets`. If its tracks cover only some slices, as on PHerc. 0009B, add `--z FIRST END` to the crossings command to get exactly the same file as villa.
 
 ## Limits
 
-- Tested only on Linux (x86-64, Python 3.13), not on a Mac or Windows.
+- Tested only on Linux (x86-64, Python 3.11 to 3.14, gcc and clang), not on a Mac or Windows.
 - The grower makes the same patches as villa's default grower, good and bad ones.
-- The track engine has only run on parts of PHerc. 0826 and PHerc. 0800, not on a whole scroll.
+- The track engine has only run on parts of PHerc. 0800, 0826 and 1203, not on a whole scroll.
 - villa's track extraction also has a version for newer NVIDIA cards. The engine was only compared with the processor version.
 
 ## Experimental: patch sets
@@ -48,7 +49,7 @@ Patches made with villa's default grower (the faster version here), from the tra
 | PHerc. 0800 | 20250521135224 (8.640 um) | 28,775 | 4,492 cm² | 33 % |
 | PHerc. 0826 | 20250821151701 (9.362 um) | 7,115 | 1,687 cm² | 33 % |
 
-Patches under 80,000 square voxels are left out (0.060 cm² on PHerc. 0800, 0.070 cm² on PHerc. 0826), as in villa's random mode. The coordinates belong to these scans, not to the new ones of December 23.
+Patches under 80,000 square voxels are left out (0.060 cm² on PHerc. 0800, 0.070 cm² on PHerc. 0826), as in villa's random mode. The coordinates belong to these volumes, not to the new reconstructions that the team has released since December 23.
 
 ```sh
 python patch_sets/patchset.py unpack patch_sets/PHerc0826/*.patches FOLDER      # villa's tifxyz folders, which vc_object_ingest reads

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cover a whole scroll with machine-grown patches.
+"""Grow patches all over a scroll.
 
 Runs villa's grow_track_graph.py (or a drop-in replacement) on random seeds of its own pool, batch after batch, and
 skips a seed when the patches grown so far already cover most of its track. Stops at a target coverage or a time limit.

@@ -6,4 +6,5 @@ numcodecs
 nanobind
 libigl
 threadpoolctl
+rustworkx
 tifffile

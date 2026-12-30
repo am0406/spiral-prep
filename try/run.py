@@ -7,7 +7,7 @@
 1. surface prediction -> tracks, with this repository; compared with the tracks of villa's extract_surface_tracks.py (CPU)
 2. villa's tracks -> crossings, with this repository; compared with the file of villa's build_track_crossings.py
 3. villa's tracks -> patches, with this repository, 60 seeds; compared with the patches of villa's grow_track_graph.py
-villa/ holds villa's results (commit 583a11a, Linux, made by make_reference.sh).
+villa/ holds villa's results (commit 583a11a, Linux, made by make_reference.py).
 """
 import argparse, glob, hashlib, json, os, subprocess, sys, tarfile, time
 import cv2, numpy as np
