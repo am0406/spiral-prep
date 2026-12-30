@@ -2,15 +2,19 @@
 
 Before a spiral fit can unroll a scroll, villa finds surface tracks, works out where they cross, and can grow surface patches from them. This repository has faster versions of those three steps. They need no graphics card.
 
+**The patch grower is 4.25 times faster on the example in this repository, with the same outlines and no point more than 0.0025 voxel away.** Another AI (Codex) measured this separately: 60 starts on one processor core, median of three runs each, 17.40 s with villa and 4.10 s here. In my own runs of the same test it is 4.0 times.
+
 | villa's script | villa today | Here | Same output? |
 |---|---:|---:|---|
-| `grow_track_graph.py`, 48 random starts on PHerc. 0826 | 133 s, 0.40 GB | **23 s**, 0.21 GB | Same patches and outlines. No point moves more than 0.15 voxel |
-| the same, 24 random starts on PHerc. 0211 (larger patches) | 131 s, 0.28 GB | **33 s**, 0.22 GB | Same patches and outlines |
-| the same, 300 random starts on PHerc. 0800 | 102 s | **26 s** | Same patches and outlines |
-| `build_track_crossings.py`, the team's tracks of PHerc. 0009B (38 million points) | 4.4 s, 1.32 GB, 0.76 GB of temporary files | **1.7 s**, 0.52 GB, none | Yes, byte for byte |
-| `extract_surface_tracks.py` on the processor, 192 slices of PHerc. 0826, 4 cores | 295 s | **37 s** | **No.** About 86 % of the tracks are identical (76 to 90 % on other pieces) |
+| `grow_track_graph.py`, the example, 60 starts, one core (Codex) | 17.4 s | **4.1 s** | Same outlines. No point moves more than 0.0025 voxel |
+| the same, my own runs | 14.7 s | **3.7 s** | The same as in Codex's test |
+| 48 random starts on PHerc. 0826, one core | 119 s | **21.9 s** | Same patches and outlines. No point moves more than 0.15 voxel |
+| 24 random starts on PHerc. 0211 (larger patches), one core | 100 s | **27.5 s** | Same patches and outlines |
+| 300 random starts on PHerc. 0800, one core | 102 s | **27.0 s** | Same patches and outlines |
+| `build_track_crossings.py`, the team's tracks of PHerc. 0009B (38 million points), 4 cores | 4.6 s, 1.25 GB | **1.9 s**, 0.49 GB | Yes, the team's file byte for byte |
+| `extract_surface_tracks.py` on the processor, 192 slices of PHerc. 0826, 4 cores | 282 s, 4.21 GB | **37.5 s**, 0.50 GB | **No.** About 86 % of the tracks are identical (76 to 90 % on other pieces) |
 
-With `--qhull-triangulation` the grower's patches are the same byte for byte too; the gain is then 3.9x on PHerc. 0826 and 2.5x on PHerc. 0211. [RESULTS.md](RESULTS.md) says how everything was measured. `villa_patches/patch_grower.patch` is the grower as a patch for villa.
+With `--qhull-triangulation` every coordinate of the grower's patches is the same too; the example is then 2.9 times faster (Codex) or 2.7 times (my own runs). [BENCHMARKS.md](BENCHMARKS.md) has the full command, the inputs, the limits and each run's time for every number (for Codex's test only the medians, as it reported them). [RESULTS.md](RESULTS.md) says how the output was checked. `villa_patches/patch_grower.patch` is the grower as a patch for villa.
 
 ## Run them
 
@@ -19,7 +23,7 @@ You need Python 3.11 or newer, a C++ compiler and a copy of villa.
 ```sh
 pip install -r requirements.txt
 python build.py --villa PATH_TO_VILLA        # compiles, under a minute
-python try/run.py --villa PATH_TO_VILLA      # ten seconds: compares the tools with villa's own output on a small piece of PHerc. 0826
+python try/run.py --villa PATH_TO_VILLA      # 20 seconds: is the output the same as villa's on a small piece of PHerc. 0826? If not exactly, by how much?
 
 python patch_grower/grow_track_graph.py --help
 python crossings/make_crossings.py TRACKS.dbm.vctracks TRACKS.dbm.crossings.npz --villa PATH_TO_VILLA
@@ -54,6 +58,7 @@ Patches under 80,000 square voxels are left out (0.060 cm² on PHerc. 0800, 0.07
 ```sh
 python patch_sets/patchset.py unpack patch_sets/PHerc0826/*.patches FOLDER      # villa's tifxyz folders, which vc_object_ingest reads
 python patch_sets/make_patch_set.py TRACKS.dbm.vctracks TRACKS.dbm.crossings.npz OUT --grower patch_grower/grow_track_graph.py --target 0.3      # make your own; stops at 30 % covered
+python patch_sets/test_patchset.py                                              # patches survive packing and unpacking
 ```
 
 ## Licences

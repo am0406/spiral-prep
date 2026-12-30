@@ -10,7 +10,7 @@ villa has two kinds of licence. Most of it is MIT. The folder `volume-cartograph
 | `villa_patches/patch_grower.patch` | the same code as a patch for villa's `spiral-fitting` | MIT |
 | `crossings/` | written for this repository; follows villa's MIT file `spiral-fitting/tracks.py`. Building it compiles `vc_object_store/src/TrackCrossings.cpp` (MIT) from your villa copy | MIT |
 | `tracks/` | written for this repository; does the job of villa's `spiral-fitting/extract_surface_tracks.py` without Kimimaro | MIT |
-| `patch_sets/*.py`, `try/*.py`, `build.py` | written for this repository | MIT |
+| `patch_sets/*.py`, `try/*.py`, `benchmarks/*.py`, `build.py` | written for this repository | MIT |
 | `patch_sets/PHerc*/`, `try/predictions.zarr`, `try/villa/` | Vesuvius Challenge data (scans, surface tracks) | CC BY-NC 4.0 |
 
 The programs call these packages, which you install yourself: numpy, scipy, nanobind, threadpoolctl and tifffile (BSD), zarr and numcodecs (MIT), OpenCV and rustworkx (Apache 2.0), and libigl (MPL 2.0; its GPL part, `igl.copyleft`, isn't used). villa's own grower already uses libigl. Kimimaro (GPL) isn't used.
