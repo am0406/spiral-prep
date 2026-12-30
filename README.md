@@ -43,7 +43,7 @@ The last command starts from random tracks, skips places that are already covere
 
 | Scroll | Scan | Patches | Early, late | Area | Tracked surface covered |
 |---|---|---:|---:|---:|---:|
-| PHerc. 0800 | 20250521135224 (8.640 um) | 28,584 | 7,990, 20,594 | 4,467 cm² | 60 % |
+| PHerc. 0800 | 20250521135224 (8.640 um) | 28,775 | 7,990, 20,785 | 4,492 cm² | 60 % |
 | PHerc. 0826 | 20250821151701 (9.362 um) | 7,115 | 3,313, 3,802 | 1,687 cm² | 50 % |
 
 Area counts overlaps more than once. Early = made while less than 30 % was covered.
