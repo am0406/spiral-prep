@@ -1,12 +1,43 @@
-# Surface patches for two Grand Prize scrolls, and faster tools to make them
+# Faster patch growing, track crossings and surface tracks for villa's spiral pipeline
 
-The spiral fit unrolls a scroll from small patches of papyrus surface. This repository has patch sets for PHerc. 0800 and PHerc. 0826, and the tool that made them: villa's own patch grower with the slow parts rewritten, 4 to 6 times faster, with the same patches as before. The two steps before it, surface tracks and track crossings, are faster too.
+Before a spiral fit can unroll a scroll, villa finds surface tracks, works out where they cross, and can grow surface patches from them. This repository has faster versions of those three steps. They need no graphics card. It also has the patches made with the grower for PHerc. 0800 and PHerc. 0826, and the tests of those patches, including one that went against them.
+
+## The tools
+
+| villa's script | villa today | Here | Same output? |
+|---|---:|---:|---|
+| `grow_track_graph.py`, 48 random starts on PHerc. 0826 | 133 s, 0.40 GB | **23 s**, 0.21 GB | Same patches and outlines. No point moves more than 0.15 voxel |
+| the same, 24 random starts on PHerc. 0211 (larger patches) | 131 s, 0.28 GB | **33 s**, 0.22 GB | Same patches and outlines |
+| `build_track_crossings.py`, all of PHerc. 0009B | 9.1 s, 1.32 GB, 0.76 GB of temporary files | **4.5 s**, 0.52 GB, none | Yes, byte for byte |
+| `extract_surface_tracks.py` on the processor, 16 slabs of PHerc. 0826 | 181 s | **14.5 s** | **No.** About 90 % of the tracks are identical. Patches grown from them passed a one-time test against ATLAS-15k; not tried in a spiral fit |
+
+With `--qhull-triangulation` the patches are the same byte for byte too; the gain is then 3.9x and 2.5x. [RESULTS.md](RESULTS.md) says how everything was measured.
+
+The patch sets below were made from the tracks that the team published, not from tracks of the new engine.
+
+`villa_patches/patch_grower.patch` is the same change as a patch for villa.
+
+## Run them
+
+```sh
+pip install -r requirements.txt
+python build.py --villa PATH_TO_VILLA        # compiles, under a minute
+python try/run.py --villa PATH_TO_VILLA      # ten seconds: compares the tools with villa's own output on a small piece of PHerc. 0826
+
+python tracks/extract_tracks.py --help       # only if the team has no tracks for your scroll
+python crossings/make_crossings.py TRACKS.dbm.vctracks TRACKS.dbm.crossings.npz --villa PATH_TO_VILLA
+python patch_sets/make_patch_set.py TRACKS.dbm.vctracks TRACKS.dbm.crossings.npz OUT --grower patch_grower/grow_track_graph.py --target 0.7
+```
+
+The last command starts from random tracks, skips places that are already covered, and stops when 70 % of the tracked surface is covered. It can be stopped and started again. The team publishes tracks for many scrolls at `dl.ash2txt.org/datasets/spiral_datasets`.
+
+## The patch sets
 
 **Read this first**
 
+- **In the one spiral fit tested, they made the result worse**: 46.3 % of the held-out points landed on the wrong fitted surface with the patches, 40.2 % without (PHerc. 0826, slices 8500 to 9500, rule written first). The reason isn't known yet. Test them on your own band before you rely on them. Details: [fit_test/](fit_test/README.md).
 - The patches come from **villa's default grower**. This version is faster, but the method and the settings are villa's.
 - They were **scored against ATLAS-15k patches, which were also made by a program**. The scores compare one set with another. They are not error rates.
-- **In the one spiral fit tested, they made the result worse**: 46.3 % of the held-out points landed on the wrong fitted surface with the patches, 40.2 % without (PHerc. 0826, slices 8500 to 9500, rule written first). The reason isn't known yet. Test them on your own band before you rely on them. Details: [fit_test/](fit_test/README.md).
 - Each patch is marked **early** or **late**. Early patches were made while less than 30 % of the tracked surface was covered. If you want the safer ones, take only the `early_*` files. The difference is small: 1.9 % (early) against 2.1 % (late) wrong pairs on PHerc. 0800, 3.1 against 3.3 % on PHerc. 0826.
 - They cover whole scrolls, including the part the team keeps back to judge the 3D ink prize (the highest third of each Grand Prize scroll). **Don't use patches from there to train an ink model for that prize.**
 
@@ -17,7 +48,7 @@ The spiral fit unrolls a scroll from small patches of papyrus surface. This repo
 
 Area counts overlaps more than once. Early = made while less than 30 % was covered.
 
-## How good are they?
+### How good are they?
 
 Each set is compared with ATLAS-15k patches, which were also made by a program. Two points of one patch that lie above the same ATLAS patch should have the same height. If the heights differ by more than 12 voxels (about 0.1 mm), the pair counts as wrong.
 
@@ -47,22 +78,7 @@ PHerc. 0826 was stopped at 50 %: over its last steps the lead was no longer cert
 
 *An area of PHerc. 0211 finished by hand (above), and the same area put together from patches of the same tool that were started there on purpose (below). They cover 96.5 % of it, at a median distance of 0.8 voxel.*
 
-## The tools
-
-| villa's script | villa today | Here | Same output? |
-|---|---:|---:|---|
-| `grow_track_graph.py`, 48 random starts on PHerc. 0826 | 133 s, 0.40 GB | **23 s**, 0.21 GB | Same patches and outlines. No point moves more than 0.15 voxel |
-| the same, 24 random starts on PHerc. 0211 (larger patches) | 131 s, 0.28 GB | **33 s**, 0.22 GB | Same patches and outlines |
-| `build_track_crossings.py`, all of PHerc. 0009B | 9.1 s, 1.32 GB, 0.76 GB of temporary files | **4.5 s**, 0.52 GB, none | Yes, byte for byte |
-| `extract_surface_tracks.py` on the processor, 16 slabs of PHerc. 0826 | 181 s | **14.5 s** | **No.** About 90 % of the tracks are identical. Patches grown from them passed the same one-time test |
-
-With `--qhull-triangulation` the patches are the same byte for byte too; the gain is then 3.9x and 2.5x. [RESULTS.md](RESULTS.md) says how everything was measured.
-
-The patch sets here were made from the tracks that the team published, not from tracks of the new engine.
-
-`villa_patches/patch_grower.patch` is the same change as a patch for villa.
-
-## Use the patches
+### Use the patches
 
 ```sh
 python patch_sets/patchset.py unpack patch_sets/PHerc0826/early_*.patches FOLDER      # or *.patches for all of them
@@ -74,20 +90,6 @@ The first command writes villa's tifxyz folders; each `meta.json` says how much 
 The packed files are small (about 8 kB per cm²) because coordinates are rounded to 1/16 voxel, 0.6 micrometres.
 
 The coordinates belong to the scans in the table, not to the new scans of December 23. [vctomo-align](https://github.com/AndreasHad04/vctomo-align) moves tifxyz folders to the new ones.
-
-## Make your own
-
-```sh
-pip install -r requirements.txt
-python build.py --villa PATH_TO_VILLA        # compiles, under a minute
-python try/run.py --villa PATH_TO_VILLA      # ten seconds: compares the tools with villa's own output on a small piece of PHerc. 0826
-
-python tracks/extract_tracks.py --help       # only if the team has no tracks for your scroll
-python crossings/make_crossings.py TRACKS.dbm.vctracks TRACKS.dbm.crossings.npz --villa PATH_TO_VILLA
-python patch_sets/make_patch_set.py TRACKS.dbm.vctracks TRACKS.dbm.crossings.npz OUT --grower patch_grower/grow_track_graph.py --target 0.7
-```
-
-The last command starts from random tracks, skips places that are already covered, and stops when 70 % of the tracked surface is covered. It can be stopped and started again. The team publishes tracks for many scrolls at `dl.ash2txt.org/datasets/spiral_datasets`.
 
 ## Limits
 
