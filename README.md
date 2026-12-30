@@ -38,7 +38,7 @@ The last command starts from random tracks, skips places that are already covere
 - **In the one spiral fit tested, they made the result worse**: 46.3 % of the held-out points landed on the wrong fitted surface with the patches, 40.2 % without (PHerc. 0826, slices 8500 to 9500, rule written first). The reason isn't known yet. Test them on your own band before you rely on them. Details: [fit_test/](fit_test/README.md).
 - The patches come from **villa's default grower**. This version is faster, but the method and the settings are villa's.
 - They were **scored against ATLAS-15k patches, which were also made by a program**. The scores compare one set with another. They are not error rates.
-- Each patch is marked **early** or **late**. Early patches were made while less than 30 % of the tracked surface was covered. If you want the safer ones, take only the `early_*` files. The difference is small: 1.9 % (early) against 2.1 % (late) wrong pairs on PHerc. 0800, 3.1 against 3.3 % on PHerc. 0826.
+- Each patch is marked **early** or **late**. Early patches were made while less than 30 % of the tracked surface was covered. If you want the safer ones, take only the `early_*` files. The difference is small: 1.9 % (early) against 2.3 % (late) wrong pairs on PHerc. 0800, 3.1 against 3.3 % on PHerc. 0826.
 - They cover whole scrolls, including the part the team keeps back to judge the 3D ink prize (the highest third of each Grand Prize scroll). **Don't use patches from there to train an ink model for that prize.**
 
 | Scroll | Scan | Patches | Early, late | Area | Tracked surface covered |
@@ -67,8 +67,9 @@ Against the much smaller set that the same authors cleaned, there is no clear di
 | 20 to 30 % | 2.3, 5.4 % | 6.8, 4.6 % |
 | 30 to 40 % | 3.4, 5.5 % | 2.6, 4.6 % |
 | 40 to 50 % | 2.8, 5.7 % | 3.6, 4.8 % |
+| 50 to 60 % | 3.4, 5.7 % | not grown |
 
-PHerc. 0826 was stopped at 50 %: over its last steps the lead was no longer certain (3.2 against 4.6 %, 95 % range of the difference −2.6 to +0.1). PHerc. 0800 keeps its lead: from 40 to 50 % it is 2.8 against 5.7 % (−3.9 to −1.8), as large as at the start. It is grown to 60 % and then scored again.
+PHerc. 0826 was stopped at 50 %: over its last steps the lead was no longer certain (3.2 against 4.6 %, 95 % range of the difference −2.6 to +0.1). PHerc. 0800 kept its lead up to 60 %, where it ends: over its last step it is 3.4 against 5.6 % (−3.1 to −1.4). It wasn't grown further because each new point took more than an hour.
 
 ![One scan slice of PHerc. 0826 with the patches of three sets drawn on it](pictures/cross_section.png)
 
@@ -85,7 +86,7 @@ python patch_sets/patchset.py unpack patch_sets/PHerc0826/early_*.patches FOLDER
 vc_object_ingest --db NEW.vcobj --author YOU --derive-uuids $(uuidgen) --volume-uuid 20250821151701 --scale-factor 1 --surface FOLDER
 ```
 
-The first command writes villa's tifxyz folders; each `meta.json` says how much was already covered when the patch was made. The second is villa's own import tool; it puts all of them into an object store, which is what the spiral fit reads. It took all 7,115 patches of PHerc. 0826 without a problem.
+The first command writes villa's tifxyz folders; each `meta.json` says how much was already covered when the patch was made. The second is villa's own import tool; it puts all of them into an object store, which is what the spiral fit reads. It took all 28,775 patches of PHerc. 0800 and all 7,115 of PHerc. 0826 without a problem.
 
 The packed files are small (about 8 kB per cm²) because coordinates are rounded to 1/16 voxel, 0.6 micrometres.
 
