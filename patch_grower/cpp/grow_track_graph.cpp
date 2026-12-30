@@ -292,6 +292,9 @@ grow::Triangles qhull_triangles(const PointsUV& uv)
 grow::Raster raster_of(const PointsUV& uv, const double* xyz, double spacing, double support_radius, bool qhull)
 {
     const grow::Points points{uv.data(), xyz, uv.shape(0)};
+    for (size_t i = 0; i < 2 * points.count; ++i)
+        if (!(std::abs(points.uv[i]) < 1e6))  // NaN or far out: the solver failed
+            throw std::invalid_argument("uv is not finite or out of range");
     grow::Triangles mesh;
     if (qhull || grow::nearly_collinear(points))
         mesh = qhull_triangles(uv);
@@ -380,8 +383,6 @@ nb::tuple slim_reparameterize(Grid grid, double spacing, int decimate, int itera
         stats["slim"] = "skipped: too few vertices";
         return nb::make_tuple(grid, stats);
     }
-    if (mesh.faces.empty())  // numpy's words for the percentile of nothing
-        throw nb::index_error("index -1 is out of bounds for axis 0 with size 0");
     const std::pair<double, double> before = mesh.distortion(mesh.uv.data());
     const auto solved = nb::cast<PointsUV>(solve_slim(mesh, iterations));
     const std::pair<double, double> after = mesh.distortion(solved.data());

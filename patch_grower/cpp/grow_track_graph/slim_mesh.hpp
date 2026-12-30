@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -82,6 +83,8 @@ struct SlimMesh {
             energy.push_back((s1 * s1 + r1 * r1) + (s2 * s2 + r2 * r2));
             sum += energy.back();
         }
+        if (energy.empty())  // numpy's words for the percentile of nothing
+            throw std::out_of_range("index -1 is out of bounds for axis 0 with size 0");
         const double count = static_cast<double>(energy.size());
         std::sort(energy.begin(), energy.end());
         return {sum / count, quantile(energy, 0.95)};

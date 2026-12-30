@@ -1,0 +1,3855 @@
+diff --git a/spiral-fitting/README.md b/spiral-fitting/README.md
+index 1eb34849..a1cbba1c 100644
+--- a/spiral-fitting/README.md
++++ b/spiral-fitting/README.md
+@@ -1114,7 +1114,8 @@ uv sync            # creates .venv from pyproject.toml
+ ```
+ 
+ This also builds Spiral's native helpers as `vc_spiral.spiral_sampling`,
+-`vc_spiral.track_crossings` and `vc_spiral.track_store`. OpenMP is used when the toolchain provides it; the
++`vc_spiral.track_crossings`, `vc_spiral.track_store` and
++`vc_spiral.grow_track_graph`. OpenMP is used when the toolchain provides it; the
+ same modules build with serial kernels when it does not, and always on Windows
+ (MSVC) and macOS, where torch's wheels load their own OpenMP runtime.
+ 
+@@ -1764,6 +1765,14 @@ exact-voxel discovery, arclength calculation, and pair consolidation. The
+ extension is built with the other Spiral native modules by `uv sync` from this
+ directory. A slower Python fallback remains available.
+ 
++`grow_track_graph.py` runs its hot functions in `vc_spiral.grow_track_graph`
++when that module is built, and in Python otherwise. The Python versions are the
++reference: `VC_DISABLE_NATIVE_GROW_TRACK_GRAPH=1` selects them for comparison.
++The native surface can differ from theirs by a small fraction of a voxel where
++four points lie on a circle, because either diagonal is then a valid
++triangulation; `--qhull-triangulation` takes Qhull's choice, at some cost in
++time.
++
+ The builder needs roughly 20 bytes of temporary disk space per selected point.
+ The native radix sort temporarily holds about 32 RAM bytes per point; after the
+ sort, those arrays are released before the 8-byte-per-point arclength vector and
+diff --git a/spiral-fitting/cpp/CMakeLists.txt b/spiral-fitting/cpp/CMakeLists.txt
+index 8e504eda..502945cd 100644
+--- a/spiral-fitting/cpp/CMakeLists.txt
++++ b/spiral-fitting/cpp/CMakeLists.txt
+@@ -48,10 +48,19 @@ endfunction()
+ vc_spiral_module(vc_spiral_sampling spiral_sampling.cpp spiral_sampling)
+ vc_spiral_module(vc_spiral_track_crossings track_crossings.cpp track_crossings)
+ vc_spiral_module(vc_spiral_track_store track_store.cpp track_store)
++vc_spiral_module(vc_spiral_grow_track_graph grow_track_graph.cpp grow_track_graph)
+ 
+-target_compile_options(vc_spiral_track_crossings PRIVATE
+-    $<$<AND:$<CONFIG:RelWithDebInfo>,$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>>:-O3>
+-)
++foreach(target vc_spiral_track_crossings vc_spiral_grow_track_graph)
++    target_compile_options(${target} PRIVATE
++        $<$<AND:$<CONFIG:RelWithDebInfo>,$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>>:-O3>
++    )
++endforeach()
++
++if(NOT MSVC)
++    # No fused multiply-add: the exact predicates of the triangulation need
++    # every product rounded, and so does agreement with the Python version.
++    target_compile_options(vc_spiral_grow_track_graph PRIVATE -ffp-contract=off)
++endif()
+ 
+ # Share the exact crossing kernel with vc_object_links; keep nanobind out of it.
+ set(VC_TRACK_CROSSINGS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../vc_object_store"
+diff --git a/spiral-fitting/cpp/grow_track_graph.cpp b/spiral-fitting/cpp/grow_track_graph.cpp
+new file mode 100644
+index 00000000..b67ba8f2
+--- /dev/null
++++ b/spiral-fitting/cpp/grow_track_graph.cpp
+@@ -0,0 +1,459 @@
++// C++ twins of the hot functions of grow_track_graph.py, under the same names
++// and signatures. The Python file is the reference; it uses these when the
++// module is built and its own versions otherwise.
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include <nanobind/nanobind.h>
++#include <nanobind/ndarray.h>
++#include <nanobind/stl/string.h>
++
++#include "grow_track_graph/fill.hpp"
++#include "grow_track_graph/lattice.hpp"
++#include "grow_track_graph/raster.hpp"
++#include "grow_track_graph/refine.hpp"
++#include "grow_track_graph/slim_mesh.hpp"
++#include "grow_track_graph/trim.hpp"
++
++namespace nb = nanobind;
++namespace grow = vc::grow;
++using namespace nb::literals;
++
++namespace {
++
++using Vector = nb::ndarray<nb::numpy, const double, nb::ndim<1>, nb::c_contig>;
++using IdVector = nb::ndarray<nb::numpy, const int64_t, nb::ndim<1>, nb::c_contig>;
++using PointsUV = nb::ndarray<nb::numpy, const double, nb::shape<-1, 2>, nb::c_contig>;
++using PointsXYZ = nb::ndarray<nb::numpy, const double, nb::shape<-1, 3>, nb::c_contig>;
++using Grid = nb::ndarray<nb::numpy, const double, nb::shape<-1, -1, 3>, nb::c_contig>;
++using Simplices = nb::ndarray<nb::numpy, const int32_t, nb::shape<-1, 3>, nb::c_contig>;
++
++template <typename T>
++nb::object own(std::vector<T>&& values, std::initializer_list<size_t> shape)
++{
++    auto* held = new std::vector<T>(std::move(values));
++    nb::capsule owner(held, [](void* pointer) noexcept { delete static_cast<std::vector<T>*>(pointer); });
++    return nb::cast(nb::ndarray<nb::numpy, T>(held->data(), shape.size(), shape.begin(), owner));
++}
++
++nb::object own_mask(grow::Mask&& mask)  // 0 / 1 bytes, as a boolean array
++{
++    const size_t count = mask.size();
++    return own(std::move(mask), {count}).attr("view")("?");
++}
++
++grow::Points points_of(const PointsUV& uv, const PointsXYZ& xyz)
++{
++    if (uv.shape(0) != xyz.shape(0))
++        throw std::invalid_argument("uv and xyz have different lengths");
++    return {uv.data(), xyz.data(), uv.shape(0)};
++}
++
++const int64_t* ids_of(const IdVector& ids, const grow::Points& points)
++{
++    if (ids.shape(0) != points.count)
++        throw std::invalid_argument("track_ids and uv have different lengths");
++    return ids.data();
++}
++
++template <typename Work>
++auto without_gil(Work&& work)
++{
++    nb::gil_scoped_release release;
++    return work();
++}
++
++// scipy's _gaussian_kernel1d (truncate=4), from the center outward. numpy
++// computes it, because its exp and its sum round in their own way.
++grow::GaussianFilter gaussian_filter(double sigma)
++{
++    const nb::module_ numpy = nb::module_::import_("numpy");
++    const auto radius = static_cast<int64_t>(4.0 * sigma + 0.5);
++    const nb::object x = numpy.attr("arange")(-radius, radius + 1);
++    const nb::object phi = numpy.attr("exp")(nb::float_(-0.5 / (sigma * sigma)) * (x * x));
++    const nb::object kernel = phi / phi.attr("sum")();
++    const auto values = nb::cast<Vector>(kernel);
++    return grow::GaussianFilter(std::vector<double>(values.data() + radius, values.data() + 2 * radius + 1));
++}
++
++// The bytes of a memory-mapped array, whatever their alignment.
++const unsigned char* mapped(const nb::object& owner, const char* name, const char* dtype)
++{
++    const nb::object array = owner.attr(name);
++    if (nb::cast<std::string>(array.attr("dtype").attr("str")) != dtype)
++        throw nb::type_error((std::string(name) + " has an unexpected dtype").c_str());
++    return nb::cast<nb::ndarray<nb::numpy, const uint8_t, nb::c_contig>>(array.attr("view")("u1")).data();
++}
++
++double seconds_since(std::chrono::steady_clock::time_point start)  // as round(seconds, 1)
++{
++    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
++    return std::round(elapsed.count() * 10.0) / 10.0;
++}
++
++class PyGrower {
++public:
++    PyGrower(nb::object tracks, nb::object crossings, const grow::Parameters& parameters)
++        : tracks_(std::move(tracks)), crossings_(std::move(crossings)),
++          grower_(stores(tracks_, crossings_), parameters) {}
++
++    void grow(const nb::object& seed)
++    {
++        const auto row = nb::cast<int64_t>(tracks_.attr("validate_track")(seed));
++        nb::gil_scoped_release release;
++        auto start = std::chrono::steady_clock::now();
++        grower_.grow_lattice(row);
++        grower_.diag[grow::Count::grow_seconds] = seconds_since(start);
++        start = std::chrono::steady_clock::now();
++        grower_.finalize_graph();
++        grower_.diag[grow::Count::graph_finalize_seconds] = seconds_since(start);
++    }
++
++    nb::dict refine_uv()
++    {
++        const nb::object empty = nb::module_::import_("numpy").attr("empty");
++        const grow::RefineStats stats = grow::refine_uv(grower_, [&](size_t size) {
++            const nb::object array = empty(size);
++            double* data = nb::cast<nb::ndarray<nb::numpy, double, nb::ndim<1>, nb::c_contig>>(array).data();
++            return grow::NumpyVector{data, size, [array] { return nb::cast<double>(array.attr("dot")(array)); }};
++        });
++        nb::dict out;
++        out["nodes"] = stats.nodes;
++        out["median_shift"] = stats.median_shift;
++        out["p95_shift"] = stats.p95_shift;
++        return out;
++    }
++
++    nb::tuple surface_points_arcs(double rast_extrap) const
++    {
++        grow::SurfacePoints points = grower_.surface_points_arcs(rast_extrap);
++        const size_t count = points.arcs.size();
++        return nb::make_tuple(own(std::move(points.uv), {count, 2}), own(std::move(points.xyz), {count, 3}),
++                              own(std::move(points.track_ids), {count}), own(std::move(points.arcs), {count}));
++    }
++
++    int publish_consensus_gaps(PointsUV uv, PointsXYZ xyz, double window, double tol, double reach_uv,
++                               int min_neighbors, double max_extend)
++    {
++        nb::gil_scoped_release release;
++        return grower_.publish_consensus_gaps(uv.data(), xyz.data(), uv.shape(0), window, tol, reach_uv,
++                                              min_neighbors, max_extend);
++    }
++
++    nb::tuple fill_points(const nb::dict& kept_arcs, double spacing, double fill_gap) const
++    {
++        std::vector<std::vector<double>> kept;
++        for (const int32_t track : grower_.accepted()) {
++            const nb::int_ row(grower_.row(track));
++            auto& arcs = kept.emplace_back();
++            if (kept_arcs.contains(row)) {
++                const auto values = nb::cast<Vector>(kept_arcs[row]);
++                arcs.assign(values.data(), values.data() + values.size());
++            }
++        }
++        grow::FillPoints points = grow::fill_points(grower_, kept, spacing, fill_gap);
++        const size_t count = points.uv.size() / 2;
++        return nb::make_tuple(own(std::move(points.uv), {count, 2}), own(std::move(points.xyz), {count, 3}));
++    }
++
++    nb::list accepted() const
++    {
++        nb::list rows;
++        for (const int32_t track : grower_.accepted())
++            rows.append(grower_.row(track));
++        return rows;
++    }
++
++    nb::list discarded() const
++    {
++        nb::list rows;
++        for (const int64_t row : grower_.discarded_rows())
++            rows.append(row);
++        return rows;
++    }
++
++    nb::dict diag() const
++    {
++        nb::dict out;
++        for (const grow::Count key : grower_.diag.order) {
++            const double value = grower_.diag.value[static_cast<size_t>(key)];
++            const char* name = grow::kCountNames[static_cast<size_t>(key)];
++            if (key == grow::Count::grow_seconds || key == grow::Count::graph_finalize_seconds)
++                out[name] = value;
++            else
++                out[name] = static_cast<int64_t>(value);
++        }
++        return out;
++    }
++
++    // For inspection: anchors (s, u, v), cleared spans (lo, hi) and evidence
++    // (s, u, v, partner row, position on the partner) per accepted track.
++    nb::dict tracks() const
++    {
++        nb::dict out;
++        for (const int32_t track : grower_.accepted()) {
++            const grow::TrackUV& tuv = grower_.track_uv(track);
++            nb::list anchors, spans, evidence;
++            for (const grow::Anchor& a : tuv.anchors)
++                anchors.append(nb::make_tuple(a.s, a.u, a.v));
++            for (const grow::Span& span : tuv.ok_spans)
++                spans.append(nb::make_tuple(span.lo, span.hi));
++            for (const grow::Evidence& e : tuv.evidence)
++                evidence.append(nb::make_tuple(e.s, e.u, e.v, grower_.row(e.partner), e.s_partner));
++            out[nb::int_(grower_.row(track))] = nb::make_tuple(anchors, spans, evidence);
++        }
++        return out;
++    }
++
++private:
++    static grow::Stores stores(const nb::object& tracks, const nb::object& crossings)
++    {
++        // The .vctracks arrays are files of their own and therefore aligned.
++        grow::Stores out;
++        out.track_count = nb::cast<int64_t>(tracks.attr("track_count"));
++        out.coordinates = reinterpret_cast<const int32_t*>(mapped(tracks, "coordinates", "<i4"));
++        out.offsets = reinterpret_cast<const int64_t*>(mapped(tracks, "offsets", "<i8"));
++        out.family_codes = reinterpret_cast<const int8_t*>(mapped(tracks, "family_codes", "|i1"));
++        out.arclengths = reinterpret_cast<const double*>(mapped(tracks, "arclengths", "<f8"));
++        out.crossing_offsets = {mapped(crossings, "offsets", "<i8")};
++        out.partners = {mapped(crossings, "partners", "<i4")};
++        out.self_local = {mapped(crossings, "self_local", "<i4")};
++        out.partner_local = {mapped(crossings, "partner_local", "<i4")};
++        out.positions = {mapped(crossings, "positions", "<f8")};
++        return out;
++    }
++
++    nb::object tracks_, crossings_;  // keep the mappings alive
++    grow::GraphLatticeGrower grower_;
++};
++
++nb::object trim_offsheet_points(PointsUV uv, PointsXYZ xyz, IdVector track_ids, double residual_tol,
++                                int iterations, int window)
++{
++    const grow::Points points = points_of(uv, xyz);
++    const int64_t* ids = ids_of(track_ids, points);
++    return own_mask(without_gil([&] {
++        return grow::trim_offsheet_points(points, ids, residual_tol, iterations, window);
++    }));
++}
++
++nb::object z_consistency_trim(PointsUV uv, PointsXYZ xyz, IdVector track_ids, double cell,
++                              double sigma_cells, double tol, int window)
++{
++    const grow::Points points = points_of(uv, xyz);
++    const int64_t* ids = ids_of(track_ids, points);
++    const grow::GaussianFilter smooth = gaussian_filter(sigma_cells);
++    return own_mask(without_gil([&] {
++        return grow::z_consistency_trim(points, ids, cell, tol, window, smooth);
++    }));
++}
++
++nb::object irls_trim(PointsUV uv, PointsXYZ xyz, double cell, double sigma_cells, int iterations,
++                     double tau, double residual_tol)
++{
++    const grow::Points points = points_of(uv, xyz);
++    const grow::GaussianFilter smooth = gaussian_filter(sigma_cells);
++    return own_mask(without_gil([&] {
++        return grow::irls_trim(points, cell, iterations, tau, residual_tol, smooth);
++    }));
++}
++
++nb::dict sheet_thickness_stats(PointsUV uv, PointsXYZ xyz, double cell, double thick_tol)
++{
++    const grow::Thickness found = without_gil([&] { return grow::sheet_thickness(points_of(uv, xyz), cell, thick_tol); });
++    nb::dict out;
++    out["thick_cell_frac"] = static_cast<double>(found.thick) / static_cast<double>(std::max<int64_t>(1, found.cells));
++    out["thickness_cells"] = found.cells;
++    return out;
++}
++
++// The triangulation Qhull makes. scipy lists neighbors by opposite vertex.
++grow::Triangles qhull_triangles(const PointsUV& uv)
++{
++    const nb::object delaunay = nb::module_::import_("scipy.spatial").attr("Delaunay")(uv);
++    const auto simplices = nb::cast<Simplices>(delaunay.attr("simplices"));
++    const auto neighbors = nb::cast<Simplices>(delaunay.attr("neighbors"));
++    grow::Triangles mesh;
++    for (size_t t = 0; t < simplices.shape(0); ++t) {
++        mesh.vertices.push_back({simplices(t, 0), simplices(t, 1), simplices(t, 2)});
++        mesh.neighbors.push_back({neighbors(t, 2), neighbors(t, 0), neighbors(t, 1)});
++    }
++    return mesh;
++}
++
++// Rasterizes over the exact Delaunay triangulation or, on request, Qhull's.
++// They differ only where four or more points lie on one circle. Points on one
++// line always go to Qhull, which refuses them in its own words.
++grow::Raster raster_of(const PointsUV& uv, const double* xyz, double spacing, double support_radius, bool qhull)
++{
++    const grow::Points points{uv.data(), xyz, uv.shape(0)};
++    for (size_t i = 0; i < 2 * points.count; ++i)
++        if (!(std::abs(points.uv[i]) < 1e6))  // NaN or far out: the solver failed
++            throw std::invalid_argument("uv is not finite or out of range");
++    grow::Triangles mesh;
++    if (qhull || grow::nearly_collinear(points))
++        mesh = qhull_triangles(uv);
++    return without_gil([&] {
++        if (mesh.vertices.empty())
++            mesh = grow::Delaunay::triangulate(points.uv, points.count);
++        return grow::Rasterizer(points, mesh, spacing, support_radius).run();
++    });
++}
++
++nb::object own_grid(std::vector<double>&& xyz, const grow::Shape& shape)
++{
++    return own(std::move(xyz), {static_cast<size_t>(shape.rows), static_cast<size_t>(shape.columns), 3});
++}
++
++nb::tuple rasterize(PointsUV uv, PointsXYZ xyz, double spacing, double support_radius, bool smooth,
++                    const nb::object& /*query_workers*/, bool qhull)
++{
++    const grow::Points points = points_of(uv, xyz);
++    if (!points.count)
++        throw std::invalid_argument("zero-size array to reduction operation minimum which has no identity");
++    grow::Raster raster = raster_of(uv, xyz.data(), spacing, support_radius, qhull);
++    if (smooth)
++        grow::masked_gaussian_smooth(raster.xyz.data(), raster.shape, gaussian_filter(2.0));
++    nb::list shape;
++    shape.append(raster.shape.rows);
++    shape.append(raster.shape.columns);
++    nb::dict stats;
++    stats["grid_shape"] = shape;
++    stats["valid_vertices"] = raster.valid;
++    stats["support_radius"] = support_radius;
++    stats["spacing"] = spacing;
++    stats["input_points"] = points.count;
++    return nb::make_tuple(own_grid(std::move(raster.xyz), raster.shape), stats);
++}
++
++grow::Shape shape_of(const Grid& grid)
++{
++    return {static_cast<int64_t>(grid.shape(0)), static_cast<int64_t>(grid.shape(1))};
++}
++
++nb::object masked_gaussian_smooth(Grid grid, double sigma)
++{
++    std::vector<double> xyz(grid.data(), grid.data() + grid.size());
++    const grow::GaussianFilter smooth = gaussian_filter(sigma);
++    without_gil([&] { grow::masked_gaussian_smooth(xyz.data(), shape_of(grid), smooth); });
++    return own_grid(std::move(xyz), shape_of(grid));
++}
++
++nb::tuple mask_folded_cells(Grid grid, int dilate, double normal_sigma)
++{
++    std::vector<double> xyz(grid.data(), grid.data() + grid.size());
++    const grow::GaussianFilter smooth = gaussian_filter(normal_sigma);
++    const int64_t masked = without_gil([&] {
++        return grow::mask_folded_cells(xyz.data(), shape_of(grid), dilate, smooth);
++    });
++    nb::dict stats;
++    stats["fold_masked_vertices"] = masked;
++    return nb::make_tuple(own_grid(std::move(xyz), shape_of(grid)), stats);
++}
++
++// The solver is libigl's, called through its Python package as in the Python version.
++nb::object solve_slim(const grow::SlimMesh& mesh, int iterations)
++{
++    const nb::module_ numpy = nb::module_::import_("numpy"), igl = nb::module_::import_("igl");
++    const nb::object fortran = numpy.attr("asfortranarray");
++    auto copy = [&](auto values, size_t columns) {
++        const size_t rows = values.size() / columns;
++        return fortran(own(std::move(values), {rows, columns}));
++    };
++    const nb::object data = igl.attr("slim_precompute")(
++        copy(mesh.xyz, 3), copy(mesh.faces, 3), copy(mesh.uv, 2), igl.attr("SYMMETRIC_DIRICHLET"),
++        numpy.attr("zeros")(0, numpy.attr("int32")), fortran(numpy.attr("zeros")(nb::make_tuple(0, 2))), 0.0);
++    return numpy.attr("ascontiguousarray")(igl.attr("slim_solve")(data, iterations));
++}
++
++nb::tuple slim_reparameterize(Grid grid, double spacing, int decimate, int iterations,
++                              const nb::object& /*query_workers*/, bool fine_raster, double fold_normal_sigma,
++                              int fold_dilate, bool qhull)
++{
++    if (fine_raster)
++        throw std::invalid_argument("fine_raster is only available in the Python version");
++    nb::dict stats;
++    const grow::SlimMesh mesh(grid.data(), shape_of(grid), spacing, decimate);
++    if (mesh.vertex_count() < 16) {
++        stats["slim"] = "skipped: too few vertices";
++        return nb::make_tuple(grid, stats);
++    }
++    const std::pair<double, double> before = mesh.distortion(mesh.uv.data());
++    const auto solved = nb::cast<PointsUV>(solve_slim(mesh, iterations));
++    const std::pair<double, double> after = mesh.distortion(solved.data());
++    // Rasterize the solved mesh directly.
++    grow::Raster raster = raster_of(solved, mesh.xyz.data(), spacing, decimate * spacing, qhull);
++    const int64_t masked = grow::mask_folded_cells(raster.xyz.data(), raster.shape, fold_dilate,
++                                                   gaussian_filter(fold_normal_sigma));
++    stats["slim_iterations"] = iterations;
++    stats["mesh_vertices"] = mesh.vertex_count();
++    stats["sd_energy_mean_before"] = before.first;
++    stats["sd_energy_p95_before"] = before.second;
++    stats["sd_energy_mean_after"] = after.first;
++    stats["sd_energy_p95_after"] = after.second;
++    stats["reraster_source"] = "decimated_slim_mesh";
++    stats["reraster_valid_vertices"] = raster.valid;
++    stats["fold_masked_vertices"] = masked;
++    return nb::make_tuple(own_grid(std::move(raster.xyz), raster.shape), stats);
++}
++
++}  // namespace
++
++NB_MODULE(grow_track_graph, module)
++{
++    nb::class_<PyGrower>(module, "GraphLatticeGrower")
++        .def("__init__",
++             [](PyGrower* self, nb::object tracks, nb::object crossings, double uv_radius,
++                double pair_tol_abs, double pair_tol_frac, double transverse_frac, double extrap_limit,
++                int min_obs, double min_track_arclength, double anchor_reach, int min_connect,
++                double evidence_spacing, double rail_agree_frac, int rail_min_votes,
++                double proposal_agree_frac, int span_witnesses, double witness_min_offset,
++                double witness_max_offset, double witness_shear_tol, const std::string& graph_trim,
++                double max_span, double blind_gap, bool anchor_corroborate, double growth_min_span) {
++                 new (self) PyGrower(std::move(tracks), std::move(crossings),
++                     {uv_radius, pair_tol_abs, pair_tol_frac, transverse_frac, extrap_limit, min_obs,
++                      min_track_arclength, anchor_reach, min_connect, evidence_spacing, rail_agree_frac,
++                      rail_min_votes, proposal_agree_frac, span_witnesses, witness_min_offset,
++                      witness_max_offset, witness_shear_tol, graph_trim != "none", max_span, blind_gap,
++                      anchor_corroborate, growth_min_span});
++             },
++             "tracks"_a, "crossings"_a, nb::kw_only(), "uv_radius"_a, "pair_tol_abs"_a = 6.0,
++             "pair_tol_frac"_a = 0.25, "transverse_frac"_a = 0.6, "extrap_limit"_a = 200.0,
++             "min_obs"_a = 2, "min_track_arclength"_a, "anchor_reach"_a, "min_connect"_a,
++             "evidence_spacing"_a, "rail_agree_frac"_a, "rail_min_votes"_a, "proposal_agree_frac"_a,
++             "span_witnesses"_a, "witness_min_offset"_a, "witness_max_offset"_a, "witness_shear_tol"_a,
++             "graph_trim"_a, "max_span"_a, "blind_gap"_a, "anchor_corroborate"_a, "growth_min_span"_a)
++        .def("grow", &PyGrower::grow, "seed"_a)
++        .def("refine_uv", &PyGrower::refine_uv)
++        .def("surface_points_arcs", &PyGrower::surface_points_arcs, "rast_extrap"_a = 100.0)
++        .def("publish_consensus_gaps", &PyGrower::publish_consensus_gaps, "uv_kept"_a, "xyz_kept"_a,
++             nb::kw_only(), "window"_a = 40.0, "tol"_a = 5.0, "reach_uv"_a = 50.0,
++             "min_neighbors"_a = 30, "max_extend"_a = 120.0)
++        .def("fill_points", &PyGrower::fill_points, "kept_arcs"_a, nb::kw_only(), "spacing"_a, "fill_gap"_a)
++        .def_prop_ro("accepted", &PyGrower::accepted)
++        .def_prop_ro("discarded", &PyGrower::discarded)
++        .def_prop_ro("diag", &PyGrower::diag)
++        .def("tracks", &PyGrower::tracks);
++
++    module.def("trim_offsheet_points", &trim_offsheet_points, "uv"_a, "xyz"_a, "track_ids"_a, nb::kw_only(),
++               "residual_tol"_a = 6.0, "iterations"_a = 2, "window"_a = 9);
++    module.def("z_consistency_trim", &z_consistency_trim, "uv"_a, "xyz"_a, "track_ids"_a, nb::kw_only(),
++               "cell"_a = 8.0, "sigma_cells"_a = 4.0, "tol"_a = 12.0, "window"_a = 9);
++    module.def("irls_trim", &irls_trim, "uv"_a, "xyz"_a, nb::kw_only(), "cell"_a = 4.0,
++               "sigma_cells"_a = 2.0, "iterations"_a = 3, "tau"_a = 5.0, "residual_tol"_a = 7.0);
++    module.def("sheet_thickness_stats", &sheet_thickness_stats, "uv"_a, "xyz"_a, nb::kw_only(),
++               "cell"_a = 24.0, "thick_tol"_a = 7.0);
++    module.def("rasterize", &rasterize, "uv"_a, "xyz"_a, nb::kw_only(), "spacing"_a = 2.0,
++               "support_radius"_a = 35.0, "smooth"_a = true, "query_workers"_a = nb::none(), "qhull"_a = false);
++    module.def("masked_gaussian_smooth", &masked_gaussian_smooth, "grid"_a, "sigma"_a = 2.0);
++    module.def("mask_folded_cells", &mask_folded_cells, "grid"_a, nb::kw_only(), "dilate"_a = 2,
++               "normal_sigma"_a = 5.0);
++    module.def("slim_reparameterize", &slim_reparameterize, "grid"_a, nb::kw_only(), "spacing"_a = 2.0,
++               "decimate"_a = 4, "iterations"_a = 8, "query_workers"_a = nb::none(), "fine_raster"_a = false,
++               "fold_normal_sigma"_a = 5.0, "fold_dilate"_a = 2, "qhull"_a = false);
++}
+diff --git a/spiral-fitting/cpp/grow_track_graph/delaunay.hpp b/spiral-fitting/cpp/grow_track_graph/delaunay.hpp
+new file mode 100644
+index 00000000..2dc0ae23
+--- /dev/null
++++ b/spiral-fitting/cpp/grow_track_graph/delaunay.hpp
+@@ -0,0 +1,307 @@
++// Exact Delaunay triangulation of points in the plane, for rasterize().
++//
++// Points are inserted one by one and Lawson flips restore the Delaunay
++// property. All decisions use exact signs, so the result is the Delaunay
++// triangulation; it is unique except for four or more points on one circle.
++// A vertex at infinity closes the convex hull: every hull edge carries a
++// "ghost" triangle, which makes insertion outside the hull an ordinary case.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cmath>
++#include <cstdint>
++#include <utility>
++#include <vector>
++
++namespace vc::grow {
++
++struct UV { double u, v; };
++
++// An exact sum of doubles, kept as nonoverlapping terms of growing magnitude
++// (Shewchuk, "Adaptive Precision Floating-Point Arithmetic and Fast Robust
++// Geometric Predicates", 1997). Needs IEEE arithmetic without contraction.
++template <int Capacity>
++struct Expansion {
++    double term[Capacity];
++    int size = 0;
++
++    void add(double value)
++    {
++        int kept = 0;
++        for (int i = 0; i < size; ++i) {
++            const double sum = value + term[i], part = sum - value;
++            const double tail = (value - (sum - part)) + (term[i] - part);
++            if (tail != 0.0)
++                term[kept++] = tail;
++            value = sum;
++        }
++        if (value != 0.0)
++            term[kept++] = value;
++        size = kept;
++    }
++    void add_product(double a, double b)
++    {
++        constexpr double splitter = 134217729.0;  // 2^27 + 1
++        const double a_high = splitter * a - (splitter * a - a), a_low = a - a_high;
++        const double b_high = splitter * b - (splitter * b - b), b_low = b - b_high;
++        const double product = a * b;
++        add(a_low * b_low - (((product - a_high * b_high) - a_low * b_high) - a_high * b_low));
++        add(product);
++    }
++    template <int M, int N>
++    void add_product(const Expansion<M>& a, const Expansion<N>& b, double sign = 1.0)
++    {
++        for (int i = 0; i < a.size; ++i)
++            for (int j = 0; j < b.size; ++j)
++                add_product(sign * a.term[i], b.term[j]);
++    }
++    double sign() const { return size ? term[size - 1] : 0.0; }
++};
++
++inline Expansion<2> exact_difference(double a, double b)
++{
++    Expansion<2> out;
++    out.add(a);
++    out.add(-b);
++    return out;
++}
++
++// Positive when a, b, c turn counterclockwise, zero when they are collinear.
++inline double orientation(const UV& a, const UV& b, const UV& c)
++{
++    const double left = (a.u - c.u) * (b.v - c.v), right = (a.v - c.v) * (b.u - c.u);
++    const double determinant = left - right;
++    if (std::abs(determinant) >= 3.3306690738754716e-16 * (std::abs(left) + std::abs(right)))
++        return determinant;
++    Expansion<16> exact;
++    exact.add_product(exact_difference(a.u, c.u), exact_difference(b.v, c.v));
++    exact.add_product(exact_difference(a.v, c.v), exact_difference(b.u, c.u), -1.0);
++    return exact.sign();
++}
++
++// Positive when d lies inside the circle through a, b, c (counterclockwise).
++inline double in_circle(const UV& a, const UV& b, const UV& c, const UV& d)
++{
++    const double au = a.u - d.u, av = a.v - d.v, bu = b.u - d.u, bv = b.v - d.v;
++    const double cu = c.u - d.u, cv = c.v - d.v;
++    const double a2 = au * au + av * av, b2 = bu * bu + bv * bv, c2 = cu * cu + cv * cv;
++    const double determinant = a2 * (bu * cv - cu * bv) + b2 * (cu * av - au * cv) + c2 * (au * bv - bu * av);
++    const double size = (std::abs(bu * cv) + std::abs(cu * bv)) * a2
++        + (std::abs(cu * av) + std::abs(au * cv)) * b2 + (std::abs(au * bv) + std::abs(bu * av)) * c2;
++    if (std::abs(determinant) > 1.1102230246251577e-15 * size)
++        return determinant;
++    const std::array<const UV*, 3> corner{&a, &b, &c};
++    Expansion<1536> exact;
++    for (int i = 0; i < 3; ++i) {
++        const UV &p = *corner[i], &q = *corner[(i + 1) % 3], &r = *corner[(i + 2) % 3];
++        const auto pu = exact_difference(p.u, d.u), pv = exact_difference(p.v, d.v);
++        Expansion<16> square, turn;
++        square.add_product(pu, pu);
++        square.add_product(pv, pv);
++        turn.add_product(exact_difference(q.u, d.u), exact_difference(r.v, d.v));
++        turn.add_product(exact_difference(r.u, d.u), exact_difference(q.v, d.v), -1.0);
++        exact.add_product(square, turn);
++    }
++    return exact.sign();
++}
++
++// Counterclockwise vertex indices per triangle and, for the edge that starts
++// at each vertex, the triangle on its other side (-1 outside the hull).
++struct Triangles {
++    std::vector<std::array<int32_t, 3>> vertices, neighbors;
++};
++
++class Delaunay {
++public:
++    // Empty when all points are collinear. Repeated points are used once.
++    static Triangles triangulate(const double* uv, size_t count)
++    {
++        Delaunay mesh(uv, count);
++        return mesh.build() ? mesh.triangles() : Triangles{};
++    }
++
++private:
++    static constexpr int32_t kInfinite = -1;
++
++    // Orders the points in rounds of growing size (random, for few flips),
++    // each along a Hilbert curve (so that consecutive points are neighbors).
++    Delaunay(const double* uv, size_t count) : order_(count), point_(count)
++    {
++        double lo[2] = {uv[0], uv[1]}, extent = 0.0;
++        for (size_t i = 0; i < 2 * count; ++i)
++            lo[i % 2] = std::min(lo[i % 2], uv[i]);
++        for (size_t i = 0; i < 2 * count; ++i)
++            extent = std::max(extent, uv[i] - lo[i % 2]);
++        const double scale = extent > 0 ? 1023.0 / extent : 0.0;
++        std::vector<uint64_t> key(count);
++        for (size_t i = 0; i < count; ++i) {
++            const uint64_t random = (i + 1) * 0x9E3779B97F4A7C15ull;
++            const auto round = static_cast<uint64_t>(std::countl_zero(random | 1) / 2);
++            key[i] = (31 - round) << 52
++                | static_cast<uint64_t>(hilbert(static_cast<uint32_t>((uv[2 * i] - lo[0]) * scale),
++                                                static_cast<uint32_t>((uv[2 * i + 1] - lo[1]) * scale))) << 32
++                | i;
++        }
++        std::sort(key.begin(), key.end());
++        for (size_t i = 0; i < count; ++i) {
++            order_[i] = static_cast<int32_t>(key[i] & 0xFFFFFFFF);
++            point_[i] = {uv[2 * order_[i]], uv[2 * order_[i] + 1]};
++        }
++    }
++
++    static uint32_t hilbert(uint32_t x, uint32_t y)  // position on a 1024 x 1024 curve
++    {
++        uint32_t position = 0;
++        for (uint32_t side = 512; side; side /= 2) {
++            const bool right = x & side, up = y & side;
++            position += side * side * ((3 * right) ^ up);
++            if (!up) {
++                if (right)
++                    x = 1023 - x, y = 1023 - y;
++                std::swap(x, y);
++            }
++        }
++        return position;
++    }
++
++    // Edge e = 3 * t + k runs from vertex k to vertex k + 1 of triangle t.
++    static int32_t next(int32_t e) { return e % 3 == 2 ? e - 2 : e + 1; }
++    static int32_t previous(int32_t e) { return e % 3 == 0 ? e + 2 : e - 1; }
++    void link(int32_t e, int32_t twin) { twin_[e] = twin, twin_[twin] = e; }
++    bool is_ghost(int32_t t) const
++    {
++        return std::min({vertex_[3 * t], vertex_[3 * t + 1], vertex_[3 * t + 2]}) == kInfinite;
++    }
++
++    bool build()
++    {
++        const auto count = static_cast<int32_t>(point_.size());
++        int32_t third = 2;
++        while (third < count && orientation(point_[0], point_[1], point_[third]) == 0.0)
++            ++third;
++        if (third >= count)
++            return false;
++        std::swap(point_[2], point_[third]);
++        std::swap(order_[2], order_[third]);
++        if (orientation(point_[0], point_[1], point_[2]) < 0.0) {
++            std::swap(point_[0], point_[1]);
++            std::swap(order_[0], order_[1]);
++        }
++        vertex_.reserve(6 * point_.size());
++        vertex_ = {0, 1, 2, 1, 0, kInfinite, 2, 1, kInfinite, 0, 2, kInfinite};
++        twin_.reserve(6 * point_.size());
++        twin_.resize(12);
++        link(0, 3), link(1, 6), link(2, 9), link(4, 11), link(5, 7), link(8, 10);
++        for (int32_t p = 3; p < count; ++p)
++            insert(p);
++        return true;
++    }
++
++    // The triangle that contains p, or a ghost whose hull edge p lies beyond.
++    int32_t locate(const UV& p) const
++    {
++        int32_t t = last_, entered = -1;
++        if (is_ghost(t)) {
++            int32_t e = 3 * t;
++            while (vertex_[e] == kInfinite || vertex_[next(e)] == kInfinite)
++                ++e;
++            entered = twin_[e];
++            t = entered / 3;
++            if (orientation(point_[vertex_[entered]], point_[vertex_[next(entered)]], p) < 0.0)
++                return last_;
++        }
++        for (;;) {
++            int32_t beyond = -1;
++            for (int32_t e = 3 * t; e < 3 * t + 3 && beyond < 0; ++e)
++                if (e != entered && orientation(point_[vertex_[e]], point_[vertex_[next(e)]], p) < 0.0)
++                    beyond = e;
++            if (beyond < 0)
++                return t;
++            entered = twin_[beyond];
++            t = entered / 3;
++            if (is_ghost(t))
++                return t;
++        }
++    }
++
++    // Does the circle through the triangle (x, y, p) contain d? A circle
++    // through infinity is the half plane beyond the hull edge. Infinity lies
++    // in the circle only when p sits on the hull edge (x, y).
++    bool flips(int32_t x, int32_t y, int32_t p, int32_t d) const
++    {
++        if (d == kInfinite)
++            return orientation(point_[x], point_[y], point_[p]) == 0.0;
++        if (x == kInfinite)
++            return orientation(point_[y], point_[p], point_[d]) > 0.0;
++        if (y == kInfinite)
++            return orientation(point_[p], point_[x], point_[d]) > 0.0;
++        return in_circle(point_[x], point_[y], point_[p], point_[d]) > 0.0;
++    }
++
++    void insert(int32_t p)
++    {
++        const int32_t t = locate(point_[p]), e = 3 * t;
++        const int32_t a = vertex_[e], b = vertex_[e + 1], c = vertex_[e + 2];
++        for (const int32_t corner : {a, b, c})
++            if (corner != kInfinite && point_[corner].u == point_[p].u && point_[corner].v == point_[p].v)
++                return;
++        // Split (a, b, c) into (a, b, p), (b, c, p) and (c, a, p).
++        const auto f = static_cast<int32_t>(vertex_.size()), g = f + 3;
++        const int32_t outside_bc = twin_[e + 1], outside_ca = twin_[e + 2];
++        vertex_[e + 2] = p;
++        vertex_.insert(vertex_.end(), {b, c, p, c, a, p});
++        twin_.resize(vertex_.size());
++        link(f, outside_bc), link(g, outside_ca);
++        link(e + 1, f + 2), link(f + 1, g + 2), link(g + 1, e + 2);
++        last_ = t;
++        // p is the third vertex of every new triangle. Flip the edge opposite
++        // to it until the circles are empty.
++        stack_.assign({e, f, g});
++        while (!stack_.empty()) {
++            const int32_t xy = stack_.back(), yx = twin_[xy];
++            stack_.pop_back();
++            const int32_t xd = next(yx), dy = previous(yx), d = vertex_[dy], y = vertex_[xy + 1];
++            if (!flips(vertex_[xy], y, p, d))
++                continue;
++            // (x, y, p) and (y, x, d) become (x, d, p) and (d, y, p).
++            const int32_t other = yx - yx % 3;
++            const int32_t outside_xd = twin_[xd], outside_dy = twin_[dy], outside_yp = twin_[xy + 1];
++            vertex_[xy + 1] = d;
++            vertex_[other] = d, vertex_[other + 1] = y, vertex_[other + 2] = p;
++            link(xy, outside_xd), link(other, outside_dy), link(other + 1, outside_yp);
++            link(xy + 1, other + 2);
++            stack_.push_back(xy);
++            stack_.push_back(other);
++        }
++    }
++
++    Triangles triangles() const
++    {
++        const auto count = static_cast<int32_t>(vertex_.size() / 3);
++        std::vector<int32_t> id(static_cast<size_t>(count), -1);
++        int32_t kept = 0;
++        for (int32_t t = 0; t < count; ++t)
++            if (!is_ghost(t))
++                id[t] = kept++;
++        Triangles out;
++        out.vertices.reserve(static_cast<size_t>(kept));
++        out.neighbors.reserve(static_cast<size_t>(kept));
++        for (int32_t t = 0; t < count; ++t) {
++            if (id[t] < 0)
++                continue;
++            const int32_t e = 3 * t;
++            out.vertices.push_back({order_[vertex_[e]], order_[vertex_[e + 1]], order_[vertex_[e + 2]]});
++            out.neighbors.push_back({id[twin_[e] / 3], id[twin_[e + 1] / 3], id[twin_[e + 2] / 3]});
++        }
++        return out;
++    }
++
++    std::vector<int32_t> order_;  // insertion order -> input index
++    std::vector<UV> point_;       // in insertion order
++    std::vector<int32_t> vertex_, twin_, stack_;
++    int32_t last_ = 0;
++};
++
++}  // namespace vc::grow
+diff --git a/spiral-fitting/cpp/grow_track_graph/fill.hpp b/spiral-fitting/cpp/grow_track_graph/fill.hpp
+new file mode 100644
+index 00000000..39e153ee
+--- /dev/null
++++ b/spiral-fitting/cpp/grow_track_graph/fill.hpp
+@@ -0,0 +1,163 @@
++// GraphLatticeGrower.fill_points: Catmull-Rom densification across rails.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <vector>
++
++#include "lattice.hpp"
++#include "numeric.hpp"
++
++namespace vc::grow {
++
++// numpy.interp for xs[j] <= x < xs[j + 1], or x at the last node j.
++inline double interp(double x, const double* xs, const double* ys, size_t count, size_t j)
++{
++    if (j + 1 == count || xs[j] == x)
++        return ys[j];
++    return (ys[j + 1] - ys[j]) / (xs[j + 1] - xs[j]) * (x - xs[j]) + ys[j];
++}
++
++inline size_t last_not_above(double x, const double* xs, size_t count)
++{
++    return static_cast<size_t>(std::upper_bound(xs, xs + count, x) - xs) - 1;
++}
++
++struct FillPoints { std::vector<double> uv, xyz; };
++
++// Per accepted track (in order), the sorted arclengths of its surviving points.
++inline FillPoints fill_points(const GraphLatticeGrower& grower,
++                              const std::vector<std::vector<double>>& kept_arcs, double spacing,
++                              double fill_gap)
++{
++    const double uv_radius = grower.uv_radius();
++    using Control = std::array<double, 4>;  // transverse coordinate, x, y, z
++    struct Rail {                           // _monotone_param: parallel increasing
++        int32_t track;
++        const std::vector<double>* kept;
++        std::vector<double> parallel, s, transverse;
++    };
++    FillPoints out;
++    for (int family = 0; family < 2; ++family) {
++        std::vector<Rail> rails;
++        double t_lo = kUnbounded, t_hi = -kUnbounded;
++        for (size_t i = 0; i < grower.accepted().size(); ++i) {
++            const int32_t track = grower.accepted()[i];
++            const TrackUV& tuv = grower.track_uv(track);
++            if (tuv.gauge || tuv.family != family || tuv.anchors.size() < 2)
++                continue;
++            const auto parallel = [&](const Anchor& a) { return family == 0 ? a.u : a.v; };
++            const double sign = parallel(tuv.anchors.back()) >= parallel(tuv.anchors.front()) ? 1.0 : -1.0;
++            Rail rail{track, &kept_arcs[i], {}, {}, {}};
++            for (const Anchor& a : tuv.anchors) {
++                if (!rail.parallel.empty() && !(sign * (parallel(a) - rail.parallel.back()) > 0.1))
++                    continue;
++                rail.parallel.push_back(parallel(a));
++                rail.s.push_back(a.s);
++                rail.transverse.push_back(family == 0 ? a.v : a.u);
++            }
++            if (rail.parallel.size() < 2)
++                continue;
++            if (sign < 0) {
++                std::reverse(rail.parallel.begin(), rail.parallel.end());
++                std::reverse(rail.s.begin(), rail.s.end());
++                std::reverse(rail.transverse.begin(), rail.transverse.end());
++            }
++            t_lo = std::min(t_lo, rail.parallel.front());
++            t_hi = std::max(t_hi, rail.parallel.back());
++            rails.push_back(std::move(rail));
++        }
++        if (rails.size() < 2)
++            continue;
++        t_lo = std::max(-uv_radius, t_lo);
++        t_hi = std::min(uv_radius, t_hi);
++        if (t_hi <= t_lo)
++            continue;
++        const Arange t_grid(t_lo, t_hi + 1e-9, spacing);
++        std::vector<std::vector<Control>> per_t(static_cast<size_t>(t_grid.size));
++        for (const Rail& rail : rails) {
++            const std::vector<double>& kept = *rail.kept;
++            if (kept.empty())
++                continue;
++            const TrackUV& tuv = grower.track_uv(rail.track);
++            const int32_t* zyx = grower.points(rail.track);
++            const size_t anchors = rail.parallel.size(), count = tuv.cumulative.size();
++            auto i = static_cast<int64_t>(std::max(0.0, std::floor((rail.parallel.front() - t_lo) / spacing) - 1));
++            for (; i < t_grid.size && t_grid[i] <= rail.parallel.back(); ++i) {
++                const double t = t_grid[i];
++                if (t < rail.parallel.front())
++                    continue;
++                const size_t j = last_not_above(t, rail.parallel.data(), anchors);
++                const double s = interp(t, rail.parallel.data(), rail.s.data(), anchors, j);
++                const double q = interp(t, rail.parallel.data(), rail.transverse.data(), anchors, j);
++                // Trimmed rail regions spawn no fill.
++                const auto right = std::lower_bound(kept.begin(), kept.end(), s);
++                const double after = right == kept.end() ? kept.back() : *right;
++                const double before = right == kept.begin() ? kept.front() : *(right - 1);
++                if (!(std::min(std::abs(s - before), std::abs(after - s)) <= 8.0) || std::abs(q) > uv_radius
++                    || !tuv.in_ok_span(s))
++                    continue;
++                const size_t k = s >= tuv.cumulative.back() ? count - 1
++                    : last_not_above(std::max(s, 0.0), tuv.cumulative.data(), count);
++                Control control{q, 0, 0, 0};
++                for (int c = 0; c < 3; ++c) {
++                    const double here = zyx[3 * k + 2 - c];
++                    control[1 + c] = here;
++                    if (k + 1 < count && s > tuv.cumulative[k])
++                        control[1 + c] = (zyx[3 * k + 5 - c] - here)
++                            / (tuv.cumulative[k + 1] - tuv.cumulative[k]) * (s - tuv.cumulative[k]) + here;
++                }
++                per_t[static_cast<size_t>(i)].push_back(control);
++            }
++        }
++        std::vector<Control> row;
++        for (int64_t i_t = 0; i_t < t_grid.size; ++i_t) {
++            std::vector<Control>& controls = per_t[static_cast<size_t>(i_t)];
++            if (controls.size() < 2)
++                continue;
++            std::sort(controls.begin(), controls.end());
++            row.clear();
++            for (const Control& control : controls)
++                if (row.empty() || control[0] - row.back()[0] > 0.5)
++                    row.push_back(control);
++            const double t = t_grid[i_t];
++            for (size_t i = 0; i + 1 < row.size(); ++i) {
++                const Control &p1 = row[i], &p2 = row[i + 1];
++                const double gap = p2[0] - p1[0];
++                if (gap <= spacing || gap > fill_gap)
++                    continue;
++                // Four controls and their knots; a missing outer one is mirrored.
++                Control p0, p3;
++                for (int c = 0; c < 4; ++c) {
++                    p0[c] = i > 0 ? row[i - 1][c] : 2 * p1[c] - p2[c];
++                    p3[c] = i + 2 < row.size() ? row[i + 2][c] : 2 * p2[c] - p1[c];
++                }
++                const double k0 = p0[0], k1 = p1[0], k2 = p2[0], k3 = p3[0];
++                const Arange qs(k1 + spacing, k2 - 1e-6, spacing);
++                for (int64_t n = 0; n < qs.size; ++n) {
++                    const double q = qs[n];
++                    if (!(std::abs(q) <= uv_radius))
++                        continue;
++                    // _catmull_rom_segments
++                    const double a = (q - k0) / (k1 - k0), b = (q - k1) / (k2 - k1);
++                    const double c = (q - k2) / (k3 - k2), d = (q - k0) / (k2 - k0);
++                    const double e = (q - k1) / (k3 - k1), one_b = 1.0 - b;
++                    const double w0 = one_b * (1.0 - d) * (1.0 - a);
++                    const double w1 = one_b * ((1.0 - d) * a + d * one_b) + b * (1.0 - e) * one_b;
++                    const double w2 = one_b * d * b + b * ((1.0 - e) * b + e * (1.0 - c));
++                    const double w3 = b * e * c;
++                    if (family == 0)
++                        out.uv.insert(out.uv.end(), {t, q});
++                    else
++                        out.uv.insert(out.uv.end(), {q, t});
++                    for (int x = 1; x < 4; ++x)
++                        out.xyz.push_back(w0 * p0[x] + w1 * p1[x] + w2 * p2[x] + w3 * p3[x]);
++                }
++            }
++        }
++    }
++    return out;
++}
++
++}  // namespace vc::grow
+diff --git a/spiral-fitting/cpp/grow_track_graph/lattice.hpp b/spiral-fitting/cpp/grow_track_graph/lattice.hpp
+new file mode 100644
+index 00000000..4cd915b4
+--- /dev/null
++++ b/spiral-fitting/cpp/grow_track_graph/lattice.hpp
+@@ -0,0 +1,1184 @@
++// class GraphLatticeGrower of grow_track_graph.py, method by method, with the
++// same names. Every floating-point operation is done in the order Python does
++// it, so accepted tracks, anchors, spans and counters are identical.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <iterator>
++#include <limits>
++#include <optional>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "numeric.hpp"
++#include "quadric.hpp"
++
++namespace vc::grow {
++
++// The members of an uncompressed NPZ are memory-mapped at any byte offset.
++template <typename T>
++struct Unaligned {
++    const unsigned char* bytes = nullptr;
++    T operator[](int64_t index) const
++    {
++        T value;
++        std::memcpy(&value, bytes + index * static_cast<int64_t>(sizeof(T)), sizeof(T));
++        return value;
++    }
++};
++
++// PackedTracks and CrossingCsr: borrowed pointers into the memory-mapped files.
++struct Stores {
++    int64_t track_count = 0;
++    const int32_t* coordinates = nullptr;  // z, y, x
++    const int64_t* offsets = nullptr;
++    const int8_t* family_codes = nullptr;
++    const double* arclengths = nullptr;
++    Unaligned<int64_t> crossing_offsets;
++    Unaligned<int32_t> partners, self_local, partner_local;
++    Unaligned<double> positions;
++};
++
++struct Parameters {
++    double uv_radius, pair_tol_abs, pair_tol_frac, transverse_frac, extrap_limit;
++    int min_obs;
++    double min_track_arclength, anchor_reach;
++    int min_connect;
++    double evidence_spacing, rail_agree_frac;
++    int rail_min_votes;
++    double proposal_agree_frac;
++    int span_witnesses;
++    double witness_min_offset, witness_max_offset, witness_shear_tol;
++    bool trim_bridges;
++    double max_span, blind_gap;
++    bool anchor_corroborate;
++    double growth_min_span;
++};
++
++// The counters of GraphLatticeGrower.diag. The metadata lists them in the order
++// they were first incremented, as collections.Counter does.
++enum class Count {
++    bootstrap_ambiguous_tangent, bootstrap_accepted, obs_extrapolation_limit, obs_outside_radius,
++    lattice_underconnected, orientation_flip_reject, lattice_disagree_reject,
++    graph_growth_narrow_reject, rail_discarded, lattice_lost_support, accepted, knitted_anchors,
++    iterations, growth_cycles, growth_stop_exhausted, grow_seconds, graph_trimmed,
++    graph_no_evidence_drop, graph_span_too_long, graph_fixpoint_iterations, graph_span_published,
++    graph_span_rejected, graph_anchor_uncorroborated, graph_finalize_seconds,
++    gap_window_published, gap_window_reject, end_window_published, size
++};
++inline constexpr const char* kCountNames[] = {
++    "bootstrap_ambiguous_tangent", "bootstrap_accepted", "obs_extrapolation_limit", "obs_outside_radius",
++    "lattice_underconnected", "orientation_flip_reject", "lattice_disagree_reject",
++    "graph_growth_narrow_reject", "rail_discarded", "lattice_lost_support", "accepted", "knitted_anchors",
++    "iterations", "growth_cycles", "growth_stop_exhausted", "grow_seconds", "graph_trimmed",
++    "graph_no_evidence_drop", "graph_span_too_long", "graph_fixpoint_iterations", "graph_span_published",
++    "graph_span_rejected", "graph_anchor_uncorroborated", "graph_finalize_seconds",
++    "gap_window_published", "gap_window_reject", "end_window_published"};
++static_assert(std::size(kCountNames) == static_cast<size_t>(Count::size));
++
++struct Diagnostics {
++    std::array<double, static_cast<size_t>(Count::size)> value{};
++    std::vector<Count> order;
++
++    double& operator[](Count key)
++    {
++        double& slot = value[static_cast<size_t>(key)];
++        if (slot == 0.0 && std::find(order.begin(), order.end(), key) == order.end())
++            order.push_back(key);
++        return slot;
++    }
++};
++
++struct Anchor { double s, u, v; };
++struct Span { double lo, hi; };
++// One crossing that supports a track: position on it, UV, the partner track
++// (local id) and the position on the partner.
++struct Evidence { double s, u, v; int32_t partner; double s_partner; };
++
++// TrackUV: piecewise-linear UV parameterization of one accepted track.
++struct TrackUV {
++    int family = 0;
++    double sign = 1.0;
++    bool gauge = false, bootstrap = false;
++    std::optional<double> verified_lo, verified_hi;
++    std::vector<Anchor> anchors;
++    std::vector<Span> ok_spans;
++    std::vector<Evidence> evidence;
++    std::vector<double> cumulative;  // PackedTracks.cumulative_length
++
++    static void add_span(std::vector<Span>& spans, double lo, double hi)
++    {
++        if (hi <= lo)
++            return;
++        const Span added{lo, hi};
++        spans.insert(std::upper_bound(spans.begin(), spans.end(), added,
++            [](const Span& a, const Span& b) { return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi); }), added);
++        size_t last = 0;
++        for (size_t i = 1; i < spans.size(); ++i) {
++            if (spans[i].lo <= spans[last].hi + 1.0)
++                spans[last].hi = std::max(spans[last].hi, spans[i].hi);
++            else
++                spans[++last] = spans[i];
++        }
++        spans.resize(last + 1);
++    }
++    void add_ok_span(double lo, double hi) { add_span(ok_spans, lo, hi); }
++
++    bool in_ok_span(double s, double slack = 1.0) const
++    {
++        if (gauge)
++            return true;
++        for (const Span& span : ok_spans)
++            if (span.lo - slack <= s && s <= span.hi + slack)
++                return true;
++        return false;
++    }
++
++    std::vector<Span> ok_gaps() const
++    {
++        std::vector<Span> gaps;
++        if (gauge || anchors.empty())
++            return gaps;
++        const double hi = anchors.back().s;
++        double cursor = anchors.front().s;
++        for (const Span& span : ok_spans) {
++            if (span.lo > cursor)
++                gaps.push_back({cursor, std::min(span.lo, hi)});
++            cursor = std::max(cursor, span.hi);
++            if (cursor >= hi)
++                break;
++        }
++        if (cursor < hi)
++            gaps.push_back({cursor, hi});
++        std::erase_if(gaps, [](const Span& gap) { return !(gap.hi - gap.lo > 1.0); });
++        return gaps;
++    }
++
++    double direction() const  // _sign
++    {
++        if (anchors.size() < 2)
++            return sign;
++        const Anchor &first = anchors.front(), &last = anchors.back();
++        const double d = family == 0 ? last.u - first.u : last.v - first.v;
++        return d * (last.s - first.s) >= 0 ? 1.0 : -1.0;
++    }
++
++    bool uv_at(double s, double extrap_limit, double& u, double& v) const
++    {
++        if (anchors.empty())
++            return false;
++        const Anchor &first = anchors.front(), &last = anchors.back();
++        if (s > first.s && s < last.s) {
++            const auto above = std::upper_bound(anchors.begin(), anchors.end(), s,
++                [](double value, const Anchor& anchor) { return value < anchor.s; });
++            const Anchor &b = *above, &a = *(above - 1);
++            const double t = b.s == a.s ? 0.0 : (s - a.s) / (b.s - a.s);
++            u = a.u + t * (b.u - a.u);
++            v = a.v + t * (b.v - a.v);
++            return true;
++        }
++        // A track whose anchors span only a few voxels has no reliable
++        // orientation: it may not vouch far beyond its anchored span.
++        double span = last.s - first.s;
++        if (anchors.size() == 1)
++            span = gauge ? kUnbounded : 0.0;
++        const double credit = !gauge && span < 15.0 && !verified_lo ? 20.0 : 60.0;
++        const bool before = s <= first.s;
++        const Anchor& end = before ? first : last;
++        const double gap = before ? first.s - s : s - last.s;
++        if (gap > extrap_limit)
++            return false;
++        if (!gauge) {
++            const double lo = verified_lo ? std::min(first.s, *verified_lo) : first.s;
++            const double hi = verified_hi ? std::max(last.s, *verified_hi) : last.s;
++            if (before ? s < lo - credit : s > hi + credit)
++                return false;
++        }
++        const double step = before ? -(direction() * gap) : direction() * gap;
++        u = family == 0 ? end.u + step : end.u;
++        v = family == 0 ? end.v : end.v + step;
++        return true;
++    }
++
++    void add_anchor(double s, double u, double v)
++    {
++        anchors.insert(std::upper_bound(anchors.begin(), anchors.end(), s,
++            [](double value, const Anchor& anchor) { return value < anchor.s; }), Anchor{s, u, v});
++    }
++};
++
++// Points of the published surface, one contiguous block per accepted track.
++struct SurfacePoints {
++    std::vector<double> uv, xyz, arcs;
++    std::vector<int64_t> track_ids;
++};
++
++class GraphLatticeGrower {
++public:
++    GraphLatticeGrower(const Stores& stores, const Parameters& parameters)
++        : stores_(stores), p_(parameters), slots_(1u << 15, Slot{-1, -1}) {}
++
++    Diagnostics diag;
++
++    double uv_radius() const { return p_.uv_radius; }
++    // Local ids, in the order the tracks were accepted.
++    const std::vector<int32_t>& accepted() const { return accepted_; }
++    std::vector<int64_t> discarded_rows() const
++    {
++        std::vector<int64_t> rows;
++        for (const Track& track : tracks_)
++            if (track.state == State::discarded)
++                rows.push_back(track.row);
++        return rows;
++    }
++    int64_t row(int32_t track) const { return tracks_[track].row; }
++    const int32_t* points(int32_t track) const  // z, y, x of every point
++    {
++        return stores_.coordinates + 3 * stores_.offsets[tracks_[track].row];
++    }
++    TrackUV& track_uv(int32_t track) { return uvs_[tracks_[track].uv]; }
++    const TrackUV& track_uv(int32_t track) const { return uvs_[tracks_[track].uv]; }
++
++    void grow_lattice(int64_t seed_row);
++    void finalize_graph();
++    SurfacePoints surface_points_arcs(double rast_extrap = 100.0) const;
++    int publish_consensus_gaps(const double* uv_kept, const double* xyz_kept, size_t count,
++                               double window, double tol, double reach_uv, int min_neighbors,
++                               double max_extend);
++
++private:
++    enum class State : uint8_t { free, accepted, discarded };
++    // A track the grower has met, under a small local id.
++    struct Track {
++        int64_t row;
++        int32_t uv = -1;  // index into uvs_ once accepted
++        int8_t family;
++        State state = State::free;
++        bool listed = false;  // crossings already copied to incidences_
++        int64_t first = 0, last = 0;
++    };
++    // CrossingCsr.incident, reduced to partners of the other family.
++    struct Incidence { int32_t partner, local, partner_local; double position; };
++    struct Slot { int64_t row; int32_t track; };
++    struct Observation { double s, u, v; int32_t partner; double s_partner; };
++    struct Proposal { int32_t track; std::vector<Observation> chosen; };
++    struct Crosser { int32_t track; double s, q; };
++    struct Witness { int32_t track; double lo, hi; };
++    struct PublishedSpan { double lo, hi; std::vector<Witness> witnesses; bool blind, ok; };
++
++    int32_t track_of(int64_t row);
++    std::pair<const Incidence*, const Incidence*> incident(int32_t track);
++    int64_t length(int32_t track) const
++    {
++        const int64_t row = tracks_[track].row;
++        return stores_.offsets[row + 1] - stores_.offsets[row];
++    }
++    TrackUV& accept(int32_t track);
++    void discard(int32_t track) { tracks_[track].state = State::discarded; }
++    void compact_accepted()
++    {
++        std::erase_if(accepted_, [&](int32_t t) { return tracks_[t].state != State::accepted; });
++    }
++    bool is_accepted(int32_t track) const { return tracks_[track].state == State::accepted; }
++    bool inside_uv_radius(double u, double v) const
++    {
++        return !(std::abs(u) > p_.uv_radius || std::abs(v) > p_.uv_radius);
++    }
++
++    void bootstrap_tracks(int32_t seed);
++    bool tangent(int32_t track, int64_t local, double out[3]) const;
++    void candidates(int family, std::vector<int32_t>& out);
++    void observations(int32_t candidate, std::vector<Observation>& out);
++    void consistent_subset(int family, const std::vector<Observation>& obs,
++                           std::vector<Observation>& chosen);
++    size_t distinct_partners(const std::vector<Observation>& obs);
++    bool growth_rejected(const std::vector<Observation>& chosen);
++    int iterate(int family);
++    void trim_bridges();
++    int rebuild_anchors();
++    void rail_crossers(std::vector<std::vector<Crosser>>& crossers);
++    void span_witnesses(int32_t track, const Evidence& e_i, const Evidence& e_j,
++                        const std::vector<std::vector<Crosser>>& crossers, std::vector<Witness>& hits);
++    void graph_spans();
++
++    enum class Verdict { pass, fail, frontier };
++    Verdict window_on_surface(const TrackUV& tuv, const int32_t* zyx, double w_lo, double w_hi,
++                              const NeighborGrid& tree, double tol, double reach_uv, int min_neighbors);
++
++    // A mark per track that is cleared by starting a new round.
++    uint32_t new_round() { mark_.resize(tracks_.size(), 0); return ++round_; }
++
++    Stores stores_;
++    Parameters p_;
++    std::vector<Track> tracks_;
++    std::vector<Slot> slots_;  // open-addressing table: track row -> local id
++    std::vector<Incidence> incidences_;
++    std::vector<TrackUV> uvs_;
++    std::vector<int32_t> accepted_;  // insertion order of the Python dict
++    int32_t seed_ = -1;
++    std::vector<uint32_t> mark_;
++    uint32_t round_ = 0;
++    std::vector<int32_t> tally_, tally2_;
++    std::vector<uint64_t> bits_, selected_;
++    std::vector<std::array<double, 5>> samples_;
++    std::vector<std::array<double, QuadricFit::kTerms + 3>> design_;
++    std::vector<double> residuals_;
++};
++
++inline int32_t GraphLatticeGrower::track_of(int64_t row)
++{
++    if (2 * tracks_.size() >= slots_.size()) {
++        std::vector<Slot> larger(2 * slots_.size(), Slot{-1, -1});
++        slots_.swap(larger);
++        for (size_t i = 0; i < tracks_.size(); ++i) {
++            size_t at = (static_cast<uint64_t>(tracks_[i].row) * 0x9E3779B97F4A7C15ull >> 32) & (slots_.size() - 1);
++            while (slots_[at].row >= 0)
++                at = (at + 1) & (slots_.size() - 1);
++            slots_[at] = {tracks_[i].row, static_cast<int32_t>(i)};
++        }
++    }
++    size_t at = (static_cast<uint64_t>(row) * 0x9E3779B97F4A7C15ull >> 32) & (slots_.size() - 1);
++    while (slots_[at].row >= 0) {
++        if (slots_[at].row == row)
++            return slots_[at].track;
++        at = (at + 1) & (slots_.size() - 1);
++    }
++    const auto track = static_cast<int32_t>(tracks_.size());
++    slots_[at] = {row, track};
++    tracks_.push_back({.row = row, .family = stores_.family_codes[row]});
++    return track;
++}
++
++inline auto GraphLatticeGrower::incident(int32_t track) -> std::pair<const Incidence*, const Incidence*>
++{
++    if (!tracks_[track].listed) {
++        const int64_t row = tracks_[track].row, first = static_cast<int64_t>(incidences_.size());
++        const int64_t begin = stores_.crossing_offsets[row], end = stores_.crossing_offsets[row + 1];
++        bool ascending = true;
++        for (int64_t record = begin; record < end; ++record) {
++            const int32_t partner_row = stores_.partners[record];
++            ascending &= record == begin || stores_.partners[record - 1] < partner_row;
++            const Incidence found{track_of(partner_row), stores_.self_local[record],
++                                  stores_.partner_local[record], stores_.positions[record]};
++            // Partners are stored in ascending order, once each; a store
++            // that repeats a crossing keeps the first record.
++            if (tracks_[found.partner].family == tracks_[track].family
++                || (!ascending && std::any_of(incidences_.begin() + first, incidences_.end(),
++                    [&](const Incidence& x) {
++                        return x.partner == found.partner && x.local == found.local
++                            && x.partner_local == found.partner_local;
++                    })))
++                continue;
++            incidences_.push_back(found);
++        }
++        tracks_[track].listed = true;
++        tracks_[track].first = first;
++        tracks_[track].last = static_cast<int64_t>(incidences_.size());
++    }
++    return {incidences_.data() + tracks_[track].first, incidences_.data() + tracks_[track].last};
++}
++
++inline TrackUV& GraphLatticeGrower::accept(int32_t track)
++{
++    tracks_[track].state = State::accepted;
++    tracks_[track].uv = static_cast<int32_t>(uvs_.size());
++    accepted_.push_back(track);
++    TrackUV& tuv = uvs_.emplace_back();
++    tuv.family = tracks_[track].family;
++    const int64_t count = length(track);
++    const int32_t* zyx = points(track);
++    tuv.cumulative.resize(static_cast<size_t>(count));
++    double total = 0.0;
++    for (int64_t i = 0; i < count; ++i) {
++        if (i) {
++            const double dz = static_cast<double>(zyx[3 * i]) - zyx[3 * i - 3];
++            const double dy = static_cast<double>(zyx[3 * i + 1]) - zyx[3 * i - 2];
++            const double dx = static_cast<double>(zyx[3 * i + 2]) - zyx[3 * i - 1];
++            total += std::sqrt(dz * dz + dy * dy + dx * dx);
++        }
++        tuv.cumulative[static_cast<size_t>(i)] = total;
++    }
++    return tuv;
++}
++
++inline bool GraphLatticeGrower::tangent(int32_t track, int64_t local, double out[3]) const
++{
++    const int32_t* zyx = points(track);
++    const int64_t lo = std::max<int64_t>(0, local - 2), hi = std::min(length(track) - 1, local + 2);
++    if (hi <= lo)
++        return false;
++    double squared = 0.0;
++    for (int c = 0; c < 3; ++c) {
++        out[c] = static_cast<double>(zyx[3 * hi + c]) - zyx[3 * lo + c];
++        squared += out[c] * out[c];
++    }
++    const double norm = std::sqrt(squared);
++    if (!(norm > 0))
++        return false;
++    for (int c = 0; c < 3; ++c)
++        out[c] /= norm;
++    return true;
++}
++
++inline void GraphLatticeGrower::bootstrap_tracks(int32_t seed)
++{
++    double reference[3];
++    bool have_reference = false;
++    const auto [begin, end] = incident(seed);
++    for (const Incidence* x = begin; x != end; ++x) {
++        if (is_accepted(x->partner))
++            continue;
++        double u, v, direction[3], sign = 1.0;
++        if (!track_uv(seed).uv_at(x->position, kUnbounded, u, v) || !inside_uv_radius(u, v)
++            || !tangent(x->partner, x->partner_local, direction))
++            continue;
++        if (!have_reference) {
++            std::copy_n(direction, 3, reference);
++            have_reference = true;
++        } else {
++            const double dot = direction[0] * reference[0] + direction[1] * reference[1]
++                + direction[2] * reference[2];
++            if (std::abs(dot) < 0.3) {
++                ++diag[Count::bootstrap_ambiguous_tangent];
++                continue;
++            }
++            sign = dot > 0 ? 1.0 : -1.0;
++        }
++        TrackUV& tuv = accept(x->partner);
++        const double s = tuv.cumulative.at(static_cast<size_t>(x->partner_local));
++        tuv.anchors = {{s, u, v}};
++        tuv.sign = sign;
++        tuv.verified_lo = s - 60.0;
++        tuv.verified_hi = s + 60.0;
++        tuv.bootstrap = true;
++        ++diag[Count::bootstrap_accepted];
++    }
++    // Evidence of the bootstrap anchors: their crossing with the seed.
++    for (size_t i = 1; i < accepted_.size(); ++i) {
++        const auto [first, last] = incident(accepted_[i]);
++        TrackUV& tuv = track_uv(accepted_[i]);
++        for (const Incidence* x = first; x != last; ++x) {
++            if (x->partner == seed && std::abs(x->position - tuv.anchors[0].s) < 1e-6) {
++                tuv.evidence.push_back({x->position, tuv.anchors[0].u, tuv.anchors[0].v, seed,
++                    track_uv(seed).cumulative.at(static_cast<size_t>(x->partner_local))});
++                break;
++            }
++        }
++    }
++}
++
++inline void GraphLatticeGrower::grow_lattice(int64_t seed_row)
++{
++    seed_ = track_of(seed_row);
++    if (length(seed_) < 2)
++        throw std::invalid_argument("seed track too short");
++    TrackUV& tuv = accept(seed_);
++    const double total = tuv.cumulative.back();
++    if (tuv.family == 0)
++        tuv.anchors = {{0.0, -total / 2.0, 0.0}, {total, total / 2.0, 0.0}};
++    else
++        tuv.anchors = {{0.0, 0.0, -total / 2.0}, {total, 0.0, total / 2.0}};
++    tuv.gauge = true;
++    const int family = tuv.family;
++    bootstrap_tracks(seed_);
++    int iteration = 0, cycles = 0, changed = 1;
++    while (changed) {
++        ++cycles;
++        // Seed-family proposals are judged first against bootstrap rails.
++        changed = iterate(family);
++        changed += iterate(1 - family);
++        iteration += 2;
++    }
++    diag[Count::iterations] = iteration;
++    diag[Count::growth_cycles] = cycles;
++    diag[Count::growth_stop_exhausted] = 1;
++}
++
++// Tracks of the family that at least min_connect accepted rails cross, in the
++// order the rails meet them.
++inline void GraphLatticeGrower::candidates(int family, std::vector<int32_t>& out)
++{
++    out.clear();
++    for (const int32_t rail : accepted_)
++        if (tracks_[rail].family != family)
++            incident(rail);
++    const uint32_t round = new_round();
++    tally_.resize(tracks_.size());   // rails seen
++    tally2_.resize(tracks_.size());  // last rail seen
++    for (const int32_t rail : accepted_) {
++        if (tracks_[rail].family == family)
++            continue;
++        const auto [begin, end] = incident(rail);
++        for (const Incidence* x = begin; x != end; ++x) {
++            const int32_t candidate = x->partner;
++            if (tracks_[candidate].state != State::free || tracks_[candidate].family != family)
++                continue;
++            if (mark_[candidate] != round) {
++                mark_[candidate] = round;
++                tally_[candidate] = 1;
++                tally2_[candidate] = rail;
++                out.push_back(candidate);
++            } else if (tally2_[candidate] != rail) {
++                tally2_[candidate] = rail;
++                ++tally_[candidate];
++            }
++        }
++    }
++    std::erase_if(out, [&](int32_t candidate) {
++        return tally_[candidate] < p_.min_connect
++            || !(stores_.arclengths[tracks_[candidate].row] >= p_.min_track_arclength);
++    });
++}
++
++// UV observations of a candidate from its accepted partners.
++inline void GraphLatticeGrower::observations(int32_t candidate, std::vector<Observation>& out)
++{
++    out.clear();
++    const auto [begin, end] = incident(candidate);
++    for (const Incidence* x = begin; x != end; ++x) {
++        if (!is_accepted(x->partner))
++            continue;
++        const TrackUV& tuv = track_uv(x->partner);
++        const double s_partner = tuv.cumulative.at(static_cast<size_t>(x->partner_local));
++        double u, v;
++        if (!tuv.uv_at(s_partner, p_.extrap_limit, u, v)) {
++            ++diag[Count::obs_extrapolation_limit];
++            continue;
++        }
++        if (!inside_uv_radius(u, v)) {
++            ++diag[Count::obs_outside_radius];
++            continue;
++        }
++        out.push_back({x->position, u, v, x->partner, s_partner});
++    }
++}
++
++// Greedy largest pairwise-consistent subset of observations sorted by
++// arclength; empty when it does not corroborate the candidate.
++inline void GraphLatticeGrower::consistent_subset(int family, const std::vector<Observation>& obs,
++                                                  std::vector<Observation>& chosen)
++{
++    chosen.clear();
++    const size_t n = obs.size();
++    if (static_cast<int64_t>(n) < p_.min_obs)
++        return;
++    // One bit row per observation: which others it agrees with.
++    const size_t words = (n + 63) / 64;
++    bits_.assign((n + 2) * words, 0);
++    for (size_t i = 0; i < n; ++i) {
++        for (size_t j = i + 1; j < n; ++j) {
++            const double ds = std::abs(obs[i].s - obs[j].s);
++            const double du = obs[i].u - obs[j].u, dv = obs[i].v - obs[j].v;
++            if (ds > 2.0 && !(std::abs(family == 0 ? dv : du) <= p_.transverse_frac * ds))
++                continue;
++            // The library hypot, as numpy, but only where it can matter.
++            const double tol = std::max(p_.pair_tol_abs, p_.pair_tol_frac * ds);
++            const double rough = std::abs(std::sqrt(du * du + dv * dv) - ds);
++            const double margin = 1e-9 * (ds + tol);
++            if (rough > tol + margin
++                || (rough >= tol - margin && !(std::abs(std::hypot(du, dv) - ds) <= tol)))
++                continue;
++            bits_[i * words + j / 64] |= uint64_t{1} << (j % 64);
++            bits_[j * words + i / 64] |= uint64_t{1} << (i % 64);
++        }
++    }
++    uint64_t *allowed = &bits_[n * words], *best = allowed + words;
++    std::vector<uint64_t>& selected = selected_;
++    selected.resize(words);
++    size_t best_size = 0;
++    for (size_t i = 0; i < n && best_size < n; ++i) {
++        const uint64_t* row = &bits_[i * words];
++        size_t degree = 1;
++        for (size_t w = 0; w < words; ++w)
++            degree += static_cast<size_t>(std::popcount(row[w]));
++        if (degree <= best_size)
++            continue;
++        // Agreement is symmetric, so an observation agrees with the whole
++        // selection when it is left in the intersection of its rows.
++        std::copy_n(row, words, allowed);
++        std::fill(selected.begin(), selected.end(), 0);
++        selected[i / 64] |= uint64_t{1} << (i % 64);
++        size_t size = 1;
++        for (size_t w = 0; w < words; ++w) {
++            uint64_t rest = allowed[w];
++            while (rest) {
++                const int bit = std::countr_zero(rest);
++                const uint64_t* other = &bits_[(64 * w + static_cast<size_t>(bit)) * words];
++                selected[w] |= uint64_t{1} << bit;
++                ++size;
++                for (size_t k = w; k < words; ++k)
++                    allowed[k] &= other[k];
++                rest = bit == 63 ? 0 : allowed[w] & (~uint64_t{0} << (bit + 1));
++            }
++        }
++        if (size > best_size) {
++            best_size = size;
++            std::copy_n(selected.data(), words, best);
++        }
++    }
++    for (size_t i = 0; i < n; ++i)
++        if (best[i / 64] >> (i % 64) & 1)
++            chosen.push_back(obs[i]);
++    // Two distinct partners make a corroboration.
++    if (static_cast<int64_t>(chosen.size()) < p_.min_obs || distinct_partners(chosen) < 2) {
++        chosen.clear();
++        return;
++    }
++    // Global orientation: the parallel coordinate is monotone in arclength.
++    int up = 0, down = 0;
++    for (size_t i = 1; i < chosen.size(); ++i) {
++        const double ds = chosen[i].s - chosen[i - 1].s;
++        const double dp = family == 0 ? chosen[i].u - chosen[i - 1].u : chosen[i].v - chosen[i - 1].v;
++        if (ds > 2.0 && std::abs(dp) > 2.0)
++            ++(dp > 0 ? up : down);
++    }
++    if (up && down) {
++        ++diag[Count::orientation_flip_reject];
++        chosen.clear();
++    }
++}
++
++inline size_t GraphLatticeGrower::distinct_partners(const std::vector<Observation>& obs)
++{
++    const uint32_t round = new_round();
++    size_t count = 0;
++    for (const Observation& o : obs) {
++        count += mark_[o.partner] != round;
++        mark_[o.partner] = round;
++    }
++    return count;
++}
++
++// _growth_rejection: a frontier supported only by a narrow bundle of rails.
++inline bool GraphLatticeGrower::growth_rejected(const std::vector<Observation>& chosen)
++{
++    if (p_.growth_min_span <= 0.0 || !(chosen.back().s - chosen.front().s < p_.growth_min_span))
++        return false;
++    ++diag[Count::graph_growth_narrow_reject];
++    return true;
++}
++
++// Grow one family; returns how many tracks were accepted or discarded.
++inline int GraphLatticeGrower::iterate(int family)
++{
++    std::vector<int32_t> proposed;
++    candidates(family, proposed);
++    std::vector<Proposal> provisional;
++    std::vector<int32_t> agree(tracks_.size(), 0), total(tracks_.size(), 0), voted;
++    std::vector<Observation> obs, thinned, chosen;
++    for (const int32_t candidate : proposed) {
++        observations(candidate, obs);
++        std::stable_sort(obs.begin(), obs.end(),
++                         [](const Observation& a, const Observation& b) { return a.s < b.s; });
++        // _thin_spaced: a bundle of near-coincident rails is one witness.
++        thinned.clear();
++        for (const Observation& o : obs)
++            if (thinned.empty() || !(o.s - thinned.back().s < p_.evidence_spacing))
++                thinned.push_back(o);
++        consistent_subset(family, thinned, chosen);
++        const size_t partners = distinct_partners(chosen);  // marks the chosen partners
++        if (static_cast<int64_t>(partners) < p_.min_connect) {
++            ++diag[Count::lattice_underconnected];
++            continue;
++        }
++        const uint32_t round = round_;
++        const double lo = chosen.front().s, hi = chosen.back().s;
++        if (p_.proposal_agree_frac > 0.0) {
++            // Geometric disagreement with too many of the spaced rails a
++            // proposal straddles makes the proposal itself suspect.
++            std::vector<int32_t> straddled;
++            for (const Observation& o : thinned)
++                if (mark_[o.partner] != round && lo <= o.s && o.s <= hi)
++                    straddled.push_back(o.partner);
++            std::sort(straddled.begin(), straddled.end());
++            straddled.erase(std::unique(straddled.begin(), straddled.end()), straddled.end());
++            if (static_cast<double>(partners)
++                < p_.proposal_agree_frac * static_cast<double>(partners + straddled.size())) {
++                ++diag[Count::lattice_disagree_reject];
++                continue;
++            }
++        }
++        if (growth_rejected(chosen))
++            continue;
++        for (const Observation& o : thinned) {
++            const bool agrees = mark_[o.partner] == round;
++            if (!agrees && !(lo <= o.s && o.s <= hi))
++                continue;
++            if (!total[o.partner]++)
++                voted.push_back(o.partner);
++            agree[o.partner] += agrees;
++        }
++        provisional.push_back({candidate, chosen});
++    }
++    // Rail vote: a rail mostly excluded by this round's consistent proposals
++    // is on the wrong surface.
++    int changed = 0;
++    for (const int32_t rail : voted) {
++        if (track_uv(rail).gauge || total[rail] < p_.rail_min_votes
++            || !(agree[rail] < p_.rail_agree_frac * total[rail]))
++            continue;
++        discard(rail);
++        ++diag[Count::rail_discarded];
++        ++changed;
++    }
++    compact_accepted();
++    for (auto& [candidate, support] : provisional) {
++        std::erase_if(support, [&](const Observation& o) { return !is_accepted(o.partner); });
++        if (static_cast<int64_t>(distinct_partners(support)) < p_.min_connect) {
++            ++diag[Count::lattice_lost_support];
++            continue;
++        }
++        if (growth_rejected(support))
++            continue;
++        TrackUV& tuv = accept(candidate);
++        for (const Observation& o : support) {
++            tuv.anchors.push_back({o.s, o.u, o.v});
++            tuv.evidence.push_back({o.s, o.u, o.v, o.partner, o.s_partner});
++        }
++        ++changed;
++        ++diag[Count::accepted];
++        for (const Observation& o : support) {
++            TrackUV& partner = track_uv(o.partner);
++            if (partner.gauge || std::any_of(partner.anchors.begin(), partner.anchors.end(),
++                    [&](const Anchor& a) { return std::abs(o.s_partner - a.s) < 2.0; }))
++                continue;
++            partner.add_anchor(o.s_partner, o.u, o.v);
++            partner.evidence.push_back({o.s_partner, o.u, o.v, candidate, o.s});
++            ++diag[Count::knitted_anchors];
++        }
++    }
++    return changed;
++}
++
++inline void GraphLatticeGrower::finalize_graph()
++{
++    for (int pass = 0; pass < 5; ++pass) {
++        if (p_.trim_bridges)
++            trim_bridges();
++        if (!rebuild_anchors())
++            break;
++    }
++    graph_spans();
++}
++
++// Keep only tracks with two edge-disjoint paths to the seed.
++inline void GraphLatticeGrower::trim_bridges()
++{
++    // Undirected evidence graph over the accepted tracks, each edge once.
++    std::vector<int32_t>& index = tally_;
++    index.assign(tracks_.size(), -1);
++    const auto count = static_cast<int32_t>(accepted_.size());
++    for (int32_t i = 0; i < count; ++i)
++        index[accepted_[i]] = i;
++    std::vector<std::pair<int32_t, int32_t>> edges;
++    for (int32_t i = 0; i < count; ++i)
++        for (const Evidence& e : track_uv(accepted_[i]).evidence)
++            if (is_accepted(e.partner) && index[e.partner] != i)
++                edges.push_back(std::minmax(i, index[e.partner]));
++    std::sort(edges.begin(), edges.end());
++    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
++    std::vector<int32_t> first(count + 1, 0), next, neighbor(2 * edges.size()), edge(2 * edges.size());
++    for (const auto& [a, b] : edges)
++        ++first[a + 1], ++first[b + 1];
++    for (int32_t i = 0; i < count; ++i)
++        first[i + 1] += first[i];
++    next.assign(first.begin(), first.end() - 1);
++    for (size_t k = 0; k < edges.size(); ++k) {
++        const auto [a, b] = edges[k];
++        neighbor[next[a]] = b, edge[next[a]++] = static_cast<int32_t>(k);
++        neighbor[next[b]] = a, edge[next[b]++] = static_cast<int32_t>(k);
++    }
++    // Depth-first search from the seed. A track that cannot reach above its
++    // own discovery hangs on a bridge, and so does everything below it.
++    std::vector<int32_t> order, discovered(count, -1), low(count), parent(count, -1), parent_edge(count, -1), stack;
++    next.assign(first.begin(), first.end() - 1);
++    const int32_t root = index[seed_];
++    discovered[root] = low[root] = 0;
++    order.push_back(root);
++    stack.push_back(root);
++    while (!stack.empty()) {
++        const int32_t a = stack.back();
++        if (next[a] == first[a + 1]) {
++            stack.pop_back();
++            if (parent[a] >= 0)
++                low[parent[a]] = std::min(low[parent[a]], low[a]);
++            continue;
++        }
++        const int32_t k = next[a]++, b = neighbor[k];
++        if (edge[k] == parent_edge[a])
++            continue;
++        if (discovered[b] >= 0) {
++            low[a] = std::min(low[a], discovered[b]);
++        } else {
++            discovered[b] = low[b] = static_cast<int32_t>(order.size());
++            parent[b] = a;
++            parent_edge[b] = edge[k];
++            order.push_back(b);
++            stack.push_back(b);
++        }
++    }
++    std::vector<uint8_t> keep(count, 0);
++    for (const int32_t a : order)
++        keep[a] = a == root || (keep[parent[a]] && low[a] < discovered[a]);
++    for (int32_t i = 0; i < count; ++i) {
++        if (keep[i])
++            continue;
++        discard(accepted_[i]);
++        ++diag[Count::graph_trimmed];
++    }
++    compact_accepted();
++}
++
++// Anchors become the surviving evidence crossings; tracks left without a
++// usable parameterization drop. Returns how many dropped.
++inline int GraphLatticeGrower::rebuild_anchors()
++{
++    int dropped = 0;
++    std::vector<Evidence> evidence;
++    for (bool changed = true; changed;) {
++        changed = false;
++        for (const int32_t track : accepted_) {
++            TrackUV& tuv = track_uv(track);
++            if (!is_accepted(track) || tuv.gauge)
++                continue;
++            evidence = tuv.evidence;
++            std::erase_if(evidence, [&](const Evidence& e) { return !is_accepted(e.partner); });
++            std::stable_sort(evidence.begin(), evidence.end(),
++                             [](const Evidence& a, const Evidence& b) { return a.s < b.s; });
++            size_t kept = 0;
++            for (const Evidence& e : evidence)
++                if (!kept || !(e.s - evidence[kept - 1].s < 2.0))
++                    evidence[kept++] = e;
++            evidence.resize(kept);
++            if (kept < (tuv.bootstrap ? 1u : 2u)) {
++                discard(track);
++                ++diag[Count::graph_no_evidence_drop];
++                ++dropped;
++                changed = true;
++                continue;
++            }
++            tuv.evidence = evidence;
++            tuv.anchors.clear();
++            for (const Evidence& e : evidence)
++                tuv.anchors.push_back({e.s, e.u, e.v});
++        }
++        compact_accepted();
++    }
++    return dropped;
++}
++
++// Per rail, every crossing with an accepted track of the other family: the
++// track, the position on it and the rail's transverse coordinate there.
++inline void GraphLatticeGrower::rail_crossers(std::vector<std::vector<Crosser>>& crossers)
++{
++    crossers.assign(tracks_.size(), {});
++    for (const int32_t rail : accepted_) {
++        const TrackUV& tuv = track_uv(rail);
++        const auto [begin, end] = incident(rail);
++        for (const Incidence* x = begin; x != end; ++x) {
++            double u, v;
++            if (is_accepted(x->partner) && tuv.uv_at(x->position, p_.extrap_limit, u, v))
++                crossers[rail].push_back({x->partner,
++                    track_uv(x->partner).cumulative.at(static_cast<size_t>(x->partner_local)),
++                    tuv.family == 1 ? v : u});
++        }
++    }
++}
++
++// Tracks closing a quad T-R_i-W-R_j over the span (e_i, e_j), each with the
++// arc interval of its own return path between the two rails.
++inline void GraphLatticeGrower::span_witnesses(int32_t track, const Evidence& e_i, const Evidence& e_j,
++    const std::vector<std::vector<Crosser>>& crossers, std::vector<Witness>& hits)
++{
++    hits.clear();
++    if (e_i.partner == e_j.partner)
++        return;
++    const int family = track_uv(track).family;
++    const double t_i = family == 0 ? e_i.v : e_i.u, t_j = family == 0 ? e_j.v : e_j.u;
++    const double span = e_j.s - e_i.s;
++    const double tol_arc = std::max(p_.pair_tol_abs, p_.pair_tol_frac * span);
++    auto offset_ok = [&](double offset) {
++        return p_.witness_min_offset <= std::abs(offset) && std::abs(offset) <= p_.witness_max_offset;
++    };
++    // The crossers of R_i at a usable offset, chained per track in order.
++    struct Entry { double offset, s; int32_t next; };
++    static thread_local std::vector<Entry> entries;
++    entries.clear();
++    std::vector<int32_t>&head = tally_, &tail = tally2_;
++    const uint32_t round = new_round();
++    for (const Crosser& w : crossers[e_i.partner]) {
++        const double offset = w.q - t_i;
++        if (w.track == track || !offset_ok(offset))
++            continue;
++        const auto at = static_cast<int32_t>(entries.size());
++        entries.push_back({offset, w.s, -1});
++        if (mark_[w.track] == round)
++            entries[tail[w.track]].next = at;
++        else
++            mark_[w.track] = round, head[w.track] = at;
++        tail[w.track] = at;
++    }
++    for (const Crosser& w : crossers[e_j.partner]) {
++        const double offset = w.q - t_j;
++        if (w.track == track || mark_[w.track] != round || !offset_ok(offset))
++            continue;
++        for (int32_t at = head[w.track]; at >= 0; at = entries[at].next) {
++            const Entry& entry = entries[at];
++            if (entry.offset * offset <= 0 || std::abs(entry.offset - offset) > p_.witness_shear_tol
++                || std::abs(std::abs(w.s - entry.s) - span) > tol_arc)
++                continue;
++            mark_[w.track] = 0;  // one hit per witness
++            hits.push_back({w.track, std::min(entry.s, w.s), std::max(entry.s, w.s)});
++            break;
++        }
++    }
++}
++
++// Publish anchor neighborhoods plus cycle-corroborated spans. A span's
++// witnesses only count while their own return intervals are covered by THEIR
++// valid spans and anchor neighborhoods, so validity is a fixed point.
++inline void GraphLatticeGrower::graph_spans()
++{
++    std::vector<std::vector<Crosser>> crossers;
++    rail_crossers(crossers);
++    tally_.resize(tracks_.size());
++    tally2_.resize(tracks_.size());
++    std::vector<std::vector<PublishedSpan>> spans(tracks_.size());
++    for (const int32_t track : accepted_) {
++        const TrackUV& tuv = track_uv(track);
++        if (tuv.gauge)
++            continue;
++        for (size_t i = 1; i < tuv.evidence.size(); ++i) {
++            const Evidence &e_i = tuv.evidence[i - 1], &e_j = tuv.evidence[i];
++            PublishedSpan& span = spans[track].emplace_back(PublishedSpan{e_i.s, e_j.s, {}, false, false});
++            span.blind = e_j.s - e_i.s <= p_.blind_gap;
++            const bool too_long = e_j.s - e_i.s > p_.max_span;
++            if (!span.blind && !too_long)
++                span_witnesses(track, e_i, e_j, crossers, span.witnesses);
++            if (too_long)
++                ++diag[Count::graph_span_too_long];
++            span.ok = !too_long && (span.blind || static_cast<int64_t>(span.witnesses.size()) >= p_.span_witnesses);
++        }
++    }
++    // An anchor neighborhood counts always, or with anchor_corroborate only
++    // on the seed or beside a valid span.
++    auto anchor_counts = [&](const std::vector<PublishedSpan>& own, const TrackUV& tuv, size_t i) {
++        return !p_.anchor_corroborate
++            || (is_accepted(tuv.evidence[i].partner) && track_uv(tuv.evidence[i].partner).gauge)
++            || (i > 0 && own[i - 1].ok) || (i < own.size() && own[i].ok);
++    };
++    std::vector<std::vector<Span>> covered(tracks_.size());
++    auto rebuild_covered = [&] {
++        for (const int32_t track : accepted_) {
++            const TrackUV& tuv = track_uv(track);
++            std::vector<Span>& out = covered[track];
++            out.clear();
++            if (tuv.gauge) {
++                out.push_back({-1e18, 1e18});
++                continue;
++            }
++            for (const PublishedSpan& span : spans[track])
++                if (span.ok)
++                    TrackUV::add_span(out, span.lo, span.hi);
++            for (size_t i = 0; i < tuv.evidence.size(); ++i)
++                if (anchor_counts(spans[track], tuv, i))
++                    TrackUV::add_span(out, tuv.evidence[i].s - p_.anchor_reach,
++                                      tuv.evidence[i].s + p_.anchor_reach);
++        }
++    };
++    auto interval_covered = [&](const Witness& witness) {
++        const double lo = witness.lo + p_.anchor_reach, hi = witness.hi - p_.anchor_reach;
++        if (hi <= lo)
++            return true;
++        const std::vector<Span>& intervals = covered[witness.track];
++        return std::any_of(intervals.begin(), intervals.end(),
++                           [&](const Span& span) { return span.lo <= lo && hi <= span.hi; });
++    };
++    rebuild_covered();
++    int iteration = 0;
++    for (;; ++iteration) {
++        bool changed = false;
++        for (const int32_t track : accepted_) {
++            for (PublishedSpan& span : spans[track]) {
++                if (!span.ok || span.blind)
++                    continue;
++                if (std::count_if(span.witnesses.begin(), span.witnesses.end(), interval_covered)
++                    < p_.span_witnesses) {
++                    span.ok = false;
++                    changed = true;
++                }
++            }
++        }
++        if (!changed)
++            break;
++        rebuild_covered();
++        if (iteration == 24)
++            break;
++    }
++    diag[Count::graph_fixpoint_iterations] = iteration + 1;
++    for (const int32_t track : accepted_) {
++        TrackUV& tuv = track_uv(track);
++        if (tuv.gauge)
++            continue;
++        tuv.ok_spans.clear();
++        for (const PublishedSpan& span : spans[track]) {
++            ++diag[span.ok ? Count::graph_span_published : Count::graph_span_rejected];
++            if (span.ok)
++                tuv.add_ok_span(span.lo, span.hi);
++        }
++        for (size_t i = 0; i < tuv.evidence.size(); ++i) {
++            if (anchor_counts(spans[track], tuv, i))
++                tuv.add_ok_span(tuv.evidence[i].s - p_.anchor_reach, tuv.evidence[i].s + p_.anchor_reach);
++            else
++                ++diag[Count::graph_anchor_uncorroborated];
++        }
++    }
++}
++
++inline SurfacePoints GraphLatticeGrower::surface_points_arcs(double rast_extrap) const
++{
++    SurfacePoints out;
++    size_t capacity = 0;
++    for (const int32_t track : accepted_)
++        capacity += track_uv(track).cumulative.size();
++    out.uv.reserve(2 * capacity);
++    out.xyz.reserve(3 * capacity);
++    out.arcs.reserve(capacity);
++    out.track_ids.reserve(capacity);
++    for (const int32_t track : accepted_) {
++        const TrackUV& tuv = track_uv(track);
++        const int32_t* zyx = points(track);
++        for (size_t i = 0; i < tuv.cumulative.size(); ++i, zyx += 3) {
++            const double s = tuv.cumulative[i];
++            double u, v;
++            if (!tuv.in_ok_span(s) || !tuv.uv_at(s, rast_extrap, u, v) || !inside_uv_radius(u, v))
++                continue;
++            out.uv.insert(out.uv.end(), {u, v});
++            out.xyz.insert(out.xyz.end(), {static_cast<double>(zyx[2]), static_cast<double>(zyx[1]),
++                                           static_cast<double>(zyx[0])});
++            out.arcs.push_back(s);
++            out.track_ids.push_back(tracks_[track].row);
++        }
++    }
++    return out;
++}
++
++// Judge one unpublished arc window against a local quadric fit of the
++// trim-surviving surface; frontier: not enough kept points nearby to judge.
++inline auto GraphLatticeGrower::window_on_surface(const TrackUV& tuv, const int32_t* zyx, double w_lo,
++    double w_hi, const NeighborGrid& tree, double tol, double reach_uv, int min_neighbors) -> Verdict
++{
++    std::vector<std::array<double, 5>>& samples = samples_;
++    samples.clear();
++    double center[2] = {0.0, 0.0};
++    const auto& cumulative = tuv.cumulative;
++    for (auto at = std::lower_bound(cumulative.begin(), cumulative.end(), w_lo);
++         at != cumulative.end() && *at <= w_hi; ++at) {
++        double u, v;
++        if (!tuv.uv_at(*at, 1.0e9, u, v) || !inside_uv_radius(u, v))
++            continue;
++        const int32_t* point = zyx + 3 * (at - cumulative.begin());
++        samples.push_back({u, v, static_cast<double>(point[2]), static_cast<double>(point[1]),
++                           static_cast<double>(point[0])});
++        center[0] += u;
++        center[1] += v;
++    }
++    if (samples.size() < 3)
++        return Verdict::frontier;
++    center[0] /= static_cast<double>(samples.size());
++    center[1] /= static_cast<double>(samples.size());
++    design_.clear();
++    tree.in_ball(center[0], center[1], reach_uv, [&](double u, double v, const double* xyz) {
++        auto& row = design_.emplace_back();
++        QuadricFit::basis(u - center[0], v - center[1], row.data());
++        std::copy_n(xyz, 3, row.data() + QuadricFit::kTerms);
++    });
++    if (static_cast<int64_t>(design_.size()) < min_neighbors)
++        return Verdict::frontier;
++    QuadricFit fit;
++    fit.solve(design_);
++    residuals_.clear();
++    size_t far = 0;
++    for (const auto& sample : samples) {
++        double basis[QuadricFit::kTerms], squared = 0.0;
++        QuadricFit::basis(sample[0] - center[0], sample[1] - center[1], basis);
++        for (int c = 0; c < 3; ++c) {
++            double predicted = 0.0;
++            for (int k = 0; k < QuadricFit::kTerms; ++k)
++                predicted += basis[k] * fit.coefficient[k][c];
++            squared += (sample[2 + c] - predicted) * (sample[2 + c] - predicted);
++        }
++        residuals_.push_back(std::sqrt(squared));
++        far += residuals_.back() > 1.5 * tol;
++    }
++    const auto middle = residuals_.begin() + static_cast<std::ptrdiff_t>(residuals_.size() / 2);
++    std::nth_element(residuals_.begin(), middle, residuals_.end());
++    double median = *middle;
++    if (residuals_.size() % 2 == 0)
++        median = (*std::max_element(residuals_.begin(), middle) + median) / 2.0;
++    return median > tol || static_cast<double>(far) / static_cast<double>(residuals_.size()) > 0.34
++        ? Verdict::fail : Verdict::pass;
++}
++
++// Second-chance publishing: every unpublished window and outward extension
++// that lies on the trimmed surface. Returns the number published.
++inline int GraphLatticeGrower::publish_consensus_gaps(const double* uv_kept, const double* xyz_kept,
++    size_t count, double window, double tol, double reach_uv, int min_neighbors, double max_extend)
++{
++    if (!count)
++        return 0;
++    const NeighborGrid tree(uv_kept, xyz_kept, count, 0.2 * reach_uv);
++    int published = 0;
++    for (const int32_t track : accepted_) {
++        TrackUV& tuv = track_uv(track);
++        if (tuv.gauge || tuv.anchors.empty() || tuv.cumulative.empty())
++            continue;
++        const double total = tuv.cumulative.back();
++        auto judge = [&](double lo, double hi) {
++            return window_on_surface(tuv, points(track), lo, hi, tree, tol, reach_uv, min_neighbors);
++        };
++        // Interior gaps: a failing window skips ahead, the far side may pass.
++        for (const Span& gap : tuv.ok_gaps()) {
++            for (double cursor = gap.lo; cursor < gap.hi - 1.0;) {
++                const double lo = cursor, hi = std::min(gap.hi, cursor + window);
++                cursor = hi;
++                const Verdict verdict = judge(lo, hi);
++                if (verdict == Verdict::pass) {
++                    tuv.add_ok_span(lo, hi);
++                    ++published;
++                    ++diag[Count::gap_window_published];
++                } else if (verdict == Verdict::fail) {
++                    ++diag[Count::gap_window_reject];
++                }
++            }
++        }
++        // Outward extensions stop at the first window that does not pass.
++        for (const bool down : {true, false}) {
++            if (tuv.ok_spans.empty())
++                break;
++            double edge = down ? tuv.ok_spans.front().lo : tuv.ok_spans.back().hi;
++            for (double walked = 0.0; walked < max_extend; walked += window) {
++                if (down ? edge <= 0.0 : edge >= total)
++                    break;
++                const double lo = down ? std::max(0.0, edge - window) : edge;
++                const double hi = down ? edge : std::min(total, edge + window);
++                if (judge(lo, hi) != Verdict::pass)
++                    break;
++                tuv.add_ok_span(lo, hi);
++                ++published;
++                edge = down ? lo : hi;
++                ++diag[Count::end_window_published];
++            }
++        }
++    }
++    return published;
++}
++
++}  // namespace vc::grow
+diff --git a/spiral-fitting/cpp/grow_track_graph/lsqr.hpp b/spiral-fitting/cpp/grow_track_graph/lsqr.hpp
+new file mode 100644
+index 00000000..9fdefccf
+--- /dev/null
++++ b/spiral-fitting/cpp/grow_track_graph/lsqr.hpp
+@@ -0,0 +1,188 @@
++// scipy.sparse.linalg.lsqr for the systems of refine_uv, ported from scipy so
++// that it takes the same steps and stops at the same iteration.
++//
++// LSQR stops at a tolerance of 1e-6, so its result depends on the rounding of
++// its vector norms. numpy takes those from its BLAS; the two norms per
++// iteration are therefore asked of numpy itself, which keeps the refined UV
++// identical to the Python version on every machine.
++//
++// The original Fortran code was written by C. C. Paige and M. A. Saunders as
++// described in "LSQR: An algorithm for sparse linear equations and sparse
++// least squares", TOMS 8(1), 43-71 (1982), translated to Python by Jeffery
++// Kline with contributions by Mridul Aanjaneya and Bob Myhill, and adapted for
++// SciPy by Stefan van der Walt. It is licensed under the following BSD license:
++//
++// Copyright (c) 2006, Systems Optimization Laboratory
++// All rights reserved.
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are
++// met:
++//
++//     * Redistributions of source code must retain the above copyright
++//       notice, this list of conditions and the following disclaimer.
++//
++//     * Redistributions in binary form must reproduce the above
++//       copyright notice, this list of conditions and the following
++//       disclaimer in the documentation and/or other materials provided
++//       with the distribution.
++//
++//     * Neither the name of Stanford University nor the names of its
++//       contributors may be used to endorse or promote products derived
++//       from this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
++// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
++// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
++// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
++// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <functional>
++#include <limits>
++#include <vector>
++
++namespace vc::grow {
++
++// A work vector in numpy-owned memory with numpy's own dot product.
++struct NumpyVector {
++    double* data;
++    size_t size;
++    std::function<double()> dot;
++    double norm() const { return std::sqrt(dot()); }
++};
++
++// One least-squares row weight * (x[plus] - x[minus]) = weight * target.
++struct Difference { int32_t plus, minus; double weight, target; };
++
++// lsqr(A, b) with scipy's defaults, for A = the rows above followed by
++// stay_weight * identity.
++class DifferenceLsqr {
++public:
++    DifferenceLsqr(const std::vector<Difference>& rows, double stay, const NumpyVector& u,
++                   const NumpyVector& v)
++        : rows_(rows), stay_(stay), u_(u), v_(v) {}
++
++    // u holds b on entry.
++    std::vector<double> solve()
++    {
++        constexpr double eps = std::numeric_limits<double>::epsilon();
++        constexpr double atol = 1e-6, btol = 1e-6, ctol = 1 / 1e8;
++        const size_t m = u_.size, n = v_.size;
++        std::vector<double> x(n, 0.0), w(n), product(std::max(m, n));
++        const double bnorm = u_.norm();
++        double beta = bnorm, alfa = 0.0;
++        std::fill_n(v_.data, n, 0.0);
++        if (beta > 0) {
++            scale(u_, 1 / beta);
++            rmatvec(v_.data);
++            alfa = v_.norm();
++        }
++        if (alfa > 0)
++            scale(v_, 1 / alfa);
++        std::copy_n(v_.data, n, w.data());
++        double rhobar = alfa, phibar = beta;
++        if (alfa * beta == 0)
++            return x;
++        double anorm = 0, ddnorm = 0, xxnorm = 0, z = 0, cs2 = -1, sn2 = 0;
++        for (size_t iteration = 1; iteration <= 2 * n; ++iteration) {
++            matvec(product.data());
++            for (size_t i = 0; i < m; ++i)
++                u_.data[i] = product[i] - alfa * u_.data[i];
++            beta = u_.norm();
++            if (beta > 0) {
++                scale(u_, 1 / beta);
++                anorm = std::sqrt(anorm * anorm + alfa * alfa + beta * beta);
++                rmatvec(product.data());
++                for (size_t i = 0; i < n; ++i)
++                    v_.data[i] = product[i] - beta * v_.data[i];
++                alfa = v_.norm();
++                if (alfa > 0)
++                    scale(v_, 1 / alfa);
++            }
++            double cs, sn, rho;
++            sym_ortho(rhobar, beta, cs, sn, rho);
++            const double theta = sn * alfa, phi = cs * phibar;
++            rhobar = -cs * alfa;
++            phibar = sn * phibar;
++            const double tau = sn * phi, t1 = phi / rho, t2 = -theta / rho, t3 = 1 / rho;
++            // ddnorm only feeds the limit on the condition number, which the
++            // stay rows keep far away: a plain sum will do.
++            for (size_t i = 0; i < n; ++i) {
++                ddnorm += t3 * w[i] * (t3 * w[i]);
++                x[i] += t1 * w[i];
++                w[i] = v_.data[i] + t2 * w[i];
++            }
++            const double delta = sn2 * rho, gambar = -cs2 * rho, rhs = phi - delta * z;
++            const double zbar = rhs / gambar, xnorm = std::sqrt(xxnorm + zbar * zbar);
++            const double gamma = std::sqrt(gambar * gambar + theta * theta);
++            cs2 = gambar / gamma;
++            sn2 = theta / gamma;
++            z = rhs / gamma;
++            xxnorm += z * z;
++            const double acond = anorm * std::sqrt(ddnorm), rnorm = std::sqrt(phibar * phibar);
++            const double arnorm = alfa * std::abs(tau);
++            const double test1 = rnorm / bnorm, test2 = arnorm / (anorm * rnorm + eps);
++            const double test3 = 1 / (acond + eps), t4 = test1 / (1 + anorm * xnorm / bnorm);
++            const double rtol = btol + atol * anorm * xnorm / bnorm;
++            if (1 + test3 <= 1 || 1 + test2 <= 1 || 1 + t4 <= 1 || test3 <= ctol || test2 <= atol
++                || test1 <= rtol)
++                break;
++        }
++        return x;
++    }
++
++private:
++    static void scale(const NumpyVector& vector, double factor)
++    {
++        for (size_t i = 0; i < vector.size; ++i)
++            vector.data[i] = factor * vector.data[i];
++    }
++    static double sign(double value) { return value > 0 ? 1.0 : value < 0 ? -1.0 : 0.0; }
++    static void sym_ortho(double a, double b, double& c, double& s, double& r)
++    {
++        if (b == 0) {
++            c = sign(a), s = 0, r = std::abs(a);
++        } else if (a == 0) {
++            c = 0, s = sign(b), r = std::abs(b);
++        } else if (std::abs(b) > std::abs(a)) {
++            const double tau = a / b;
++            s = sign(b) / std::sqrt(1 + tau * tau), c = s * tau, r = b / s;
++        } else {
++            const double tau = b / a;
++            c = sign(a) / std::sqrt(1 + tau * tau), s = c * tau, r = a / c;
++        }
++    }
++    void matvec(double* out) const
++    {
++        for (size_t i = 0; i < rows_.size(); ++i)
++            out[i] = rows_[i].weight * v_.data[rows_[i].plus] + -rows_[i].weight * v_.data[rows_[i].minus];
++        for (size_t i = 0; i < v_.size; ++i)
++            out[rows_.size() + i] = stay_ * v_.data[i];
++    }
++    void rmatvec(double* out) const
++    {
++        std::fill_n(out, v_.size, 0.0);
++        for (size_t i = 0; i < rows_.size(); ++i) {
++            out[rows_[i].plus] += rows_[i].weight * u_.data[i];
++            out[rows_[i].minus] += -rows_[i].weight * u_.data[i];
++        }
++        for (size_t i = 0; i < v_.size; ++i)
++            out[i] += stay_ * u_.data[rows_.size() + i];
++    }
++
++    const std::vector<Difference>& rows_;
++    double stay_;
++    const NumpyVector &u_, &v_;
++};
++
++}  // namespace vc::grow
+diff --git a/spiral-fitting/cpp/grow_track_graph/numeric.hpp b/spiral-fitting/cpp/grow_track_graph/numeric.hpp
+new file mode 100644
+index 00000000..c10b5645
+--- /dev/null
++++ b/spiral-fitting/cpp/grow_track_graph/numeric.hpp
+@@ -0,0 +1,183 @@
++// The numpy and scipy.ndimage primitives grow_track_graph.py uses. Sums are
++// formed in the order the libraries form them, so results are bit-identical.
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <utility>
++#include <vector>
++
++namespace vc::grow {
++
++inline constexpr double kUnbounded = std::numeric_limits<double>::infinity();
++
++// numpy.arange(start, stop, step) for positive steps.
++struct Arange {
++    double start, delta;
++    int64_t size;
++    Arange(double first, double stop, double step)
++        : start(first), delta((first + step) - first),
++          size(std::max<int64_t>(0, static_cast<int64_t>(std::ceil((stop - first) / step)))) {}
++    double operator[](int64_t i) const
++    {
++        return i == 0 ? start : start + static_cast<double>(i) * delta;
++    }
++};
++
++// numpy.percentile(sorted values, 100 * q), linear interpolation.
++inline double quantile(const std::vector<double>& sorted, double q)
++{
++    const double at = static_cast<double>(sorted.size() - 1) * q, below = std::floor(at);
++    const auto i = static_cast<size_t>(below);
++    const double a = sorted[i], b = sorted[std::min(i + 1, sorted.size() - 1)], t = at - below;
++    return t >= 0.5 ? b - (b - a) * (1 - t) : a + (b - a) * t;
++}
++
++// 2-D filters on images of doubles, border mode "reflect":
++// d c b a | a b c d | d c b a.
++
++struct Shape {
++    int64_t rows = 0, columns = 0;
++    size_t size() const { return static_cast<size_t>(rows * columns); }
++};
++
++inline int64_t reflect(int64_t i, int64_t n)
++{
++    const int64_t period = 2 * n;
++    i %= period;
++    if (i < 0)
++        i += period;
++    return i < n ? i : period - 1 - i;
++}
++
++// Two doubles: the vector register every 64-bit target has (SSE2, NEON).
++typedef double Pair __attribute__((vector_size(16)));
++
++// scipy's correlate1d with a symmetric kernel: values i in [begin, end) of
++// left[0] * w[0] + (left[r] + right[r]) * w[r] + ... + (left[1] + right[1]) * w[1].
++inline void correlate(const double* const* left, const double* const* right, const double* weights,
++                      int64_t radius, int64_t begin, int64_t end, double* out)
++{
++    const auto load = [](const double* from) {
++        Pair pair;
++        std::memcpy(&pair, from, sizeof pair);
++        return pair;
++    };
++    int64_t i = begin;
++    for (; i + 8 <= end; i += 8, out += 8) {
++        Pair sum[4];
++        for (int k = 0; k < 4; ++k)
++            sum[k] = load(left[0] + i + 2 * k) * weights[0];
++        for (int64_t j = radius; j > 0; --j)
++            for (int k = 0; k < 4; ++k)
++                sum[k] += (load(left[j] + i + 2 * k) + load(right[j] + i + 2 * k)) * weights[j];
++        std::memcpy(out, sum, sizeof sum);
++    }
++    for (; i < end; ++i) {
++        double sum = left[0][i] * weights[0];
++        for (int64_t j = radius; j > 0; --j)
++            sum += (left[j][i] + right[j][i]) * weights[j];
++        *out++ = sum;
++    }
++}
++
++// gaussian_filter with the kernel weights[distance], on images that hold
++// `channels` values per cell.
++class GaussianFilter {
++public:
++    explicit GaussianFilter(std::vector<double> weights)
++        : weights_(std::move(weights)), radius_(static_cast<int64_t>(weights_.size()) - 1),
++          left_(weights_.size()), right_(weights_.size()) {}
++
++    void apply(const double* in, double* out, Shape shape, int64_t channels)
++    {
++        for (int64_t row = 0; row < shape.rows; ++row) {
++            down(in, shape, channels, row, 0, shape.columns);
++            along(0, shape.columns, out + row * shape.columns * channels);
++        }
++    }
++
++    // The pass down the columns for one row, as far as the pass along the row
++    // needs it for the cells [begin, end).
++    void down(const double* in, Shape shape, int64_t channels, int64_t row, int64_t begin, int64_t end)
++    {
++        channels_ = channels;
++        line_.resize(static_cast<size_t>((shape.columns + 2 * radius_) * channels));
++        double* line = line_.data() + radius_ * channels;
++        const int64_t stride = shape.columns * channels;
++        for (int64_t j = 0; j <= radius_; ++j) {
++            left_[static_cast<size_t>(j)] = in + stride * reflect(row - j, shape.rows);
++            right_[static_cast<size_t>(j)] = in + stride * reflect(row + j, shape.rows);
++        }
++        const int64_t from = std::max<int64_t>(0, begin - radius_), to = std::min(shape.columns, end + radius_);
++        correlate(left_.data(), right_.data(), weights_.data(), radius_, from * channels, to * channels,
++                  line + from * channels);
++        const auto mirror = [&](int64_t c) {
++            std::copy_n(line + reflect(c, shape.columns) * channels, channels, line + c * channels);
++        };
++        for (int64_t c = begin - radius_; c < 0; ++c)
++            mirror(c);
++        for (int64_t c = shape.columns; c < end + radius_; ++c)
++            mirror(c);
++        for (int64_t j = 0; j <= radius_; ++j) {
++            left_[static_cast<size_t>(j)] = line - j * channels;
++            right_[static_cast<size_t>(j)] = line + j * channels;
++        }
++    }
++
++    // The pass along the row that `down` prepared, for the cells [begin, end).
++    void along(int64_t begin, int64_t end, double* out) const
++    {
++        correlate(left_.data(), right_.data(), weights_.data(), radius_, begin * channels_, end * channels_, out);
++    }
++
++private:
++    std::vector<double> weights_, line_;
++    int64_t radius_, channels_ = 1;
++    std::vector<const double*> left_, right_;  // the inputs at distance j to both sides
++};
++
++// uniform_filter(size=3): a running sum along each axis.
++inline void uniform_filter3(double* image, Shape shape)
++{
++    const int64_t rows = shape.rows, columns = shape.columns;
++    std::vector<double> previous(image, image + columns), sum(static_cast<size_t>(columns)), leaving = previous;
++    auto at = [&](int64_t row) { return image + columns * std::min(row, rows - 1); };
++    // Down the columns: `leaving` is the unfiltered row that drops out next.
++    for (int64_t c = 0; c < columns; ++c)
++        sum[c] = 0.0 + previous[c] + previous[c] + at(1)[c];
++    std::vector<double> current(static_cast<size_t>(columns));
++    for (int64_t row = 0; row < rows; ++row) {
++        double* line = image + columns * row;
++        std::copy_n(line, columns, current.data());
++        if (row > 0) {
++            const double* entering = row + 1 < rows ? at(row + 1) : current.data();
++            for (int64_t c = 0; c < columns; ++c)
++                sum[c] += entering[c] - leaving[c];
++            leaving = previous;
++        }
++        for (int64_t c = 0; c < columns; ++c)
++            line[c] = sum[c] / 3.0;
++        previous = current;
++    }
++    // Along the rows.
++    for (int64_t row = 0; row < rows; ++row) {
++        double* line = image + columns * row;
++        double before = line[0], here = line[0];
++        double running = 0.0 + line[0] + line[0] + line[std::min<int64_t>(1, columns - 1)];
++        for (int64_t c = 0; c < columns; ++c) {
++            const double unfiltered = line[c];
++            if (c > 0) {
++                running += line[std::min(c + 1, columns - 1)] - before;
++                before = here;
++            }
++            here = unfiltered;
++            line[c] = running / 3.0;
++        }
++    }
++}
++
++}  // namespace vc::grow
+diff --git a/spiral-fitting/cpp/grow_track_graph/quadric.hpp b/spiral-fitting/cpp/grow_track_graph/quadric.hpp
+new file mode 100644
+index 00000000..6b1adac1
+--- /dev/null
++++ b/spiral-fitting/cpp/grow_track_graph/quadric.hpp
+@@ -0,0 +1,191 @@
++// The local surface test of publish_consensus_gaps: points near a UV position
++// (scipy's cKDTree.query_ball_point) and a least-squares quadric through them
++// (numpy.linalg.lstsq).
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++#include <utility>
++#include <vector>
++
++#include "numeric.hpp"
++
++namespace vc::grow {
++
++// Points bucketed by UV cell and stored cell by cell.
++class NeighborGrid {
++public:
++    NeighborGrid(const double* uv, const double* xyz, size_t count, double cell) : cell_(cell)
++    {
++        lo_ = {kUnbounded, kUnbounded};
++        std::array<double, 2> hi{-kUnbounded, -kUnbounded};
++        for (size_t i = 0; i < count; ++i)
++            for (int c = 0; c < 2; ++c) {
++                lo_[c] = std::min(lo_[c], uv[2 * i + c]);
++                hi[c] = std::max(hi[c], uv[2 * i + c]);
++            }
++        for (int c = 0; c < 2; ++c)
++            size_[c] = static_cast<int64_t>((hi[c] - lo_[c]) / cell_) + 1;
++        std::vector<int64_t> bin(count);
++        first_.assign(static_cast<size_t>(size_[0] * size_[1]) + 1, 0);
++        for (size_t i = 0; i < count; ++i) {
++            bin[i] = index(uv[2 * i + 1], 1) * size_[0] + index(uv[2 * i], 0);
++            ++first_[static_cast<size_t>(bin[i]) + 1];
++        }
++        for (size_t b = 1; b < first_.size(); ++b)
++            first_[b] += first_[b - 1];
++        std::vector<int64_t> next(first_.begin(), first_.end() - 1);
++        points_.resize(count);
++        for (size_t i = 0; i < count; ++i)
++            points_[static_cast<size_t>(next[static_cast<size_t>(bin[i])]++)]
++                = {uv[2 * i], uv[2 * i + 1], xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]};
++    }
++
++    // Calls visit(u, v, xyz) for every point within `reach` of (u0, v0).
++    template <typename Visit>
++    void in_ball(double u0, double v0, double reach, Visit&& visit) const
++    {
++        const int64_t row0 = index(v0 - reach, 1), row1 = index(v0 + reach, 1);
++        const int64_t column0 = index(u0 - reach, 0), column1 = index(u0 + reach, 0);
++        const double limit = reach * reach;
++        for (int64_t row = row0; row <= row1; ++row) {
++            const int64_t begin = first_[static_cast<size_t>(row * size_[0] + column0)];
++            const int64_t end = first_[static_cast<size_t>(row * size_[0] + column1) + 1];
++            for (int64_t i = begin; i < end; ++i) {
++                const std::array<double, 5>& p = points_[static_cast<size_t>(i)];
++                const double du = p[0] - u0, dv = p[1] - v0;
++                if (du * du + dv * dv <= limit)
++                    visit(p[0], p[1], &p[2]);
++            }
++        }
++    }
++
++    bool any_within(double u0, double v0, double reach) const
++    {
++        const int64_t row0 = index(v0 - reach, 1), row1 = index(v0 + reach, 1);
++        const int64_t column0 = index(u0 - reach, 0), column1 = index(u0 + reach, 0);
++        for (int64_t row = row0; row <= row1; ++row) {
++            const int64_t begin = first_[static_cast<size_t>(row * size_[0] + column0)];
++            const int64_t end = first_[static_cast<size_t>(row * size_[0] + column1) + 1];
++            for (int64_t i = begin; i < end; ++i) {
++                const std::array<double, 5>& p = points_[static_cast<size_t>(i)];
++                if (std::sqrt((p[0] - u0) * (p[0] - u0) + (p[1] - v0) * (p[1] - v0)) <= reach)
++                    return true;
++            }
++        }
++        return false;
++    }
++
++private:
++    int64_t index(double value, int axis) const
++    {
++        const double at = std::floor((value - lo_[axis]) / cell_);
++        return static_cast<int64_t>(std::clamp(at, 0.0, static_cast<double>(size_[axis] - 1)));
++    }
++    double cell_;
++    std::array<double, 2> lo_;
++    std::array<int64_t, 2> size_;
++    std::vector<int64_t> first_;
++    std::vector<std::array<double, 5>> points_;  // u, v, x, y, z
++};
++
++// Least-squares fit xyz ~ quadric(du, dv) around a center.
++class QuadricFit {
++public:
++    static constexpr int kTerms = 6;  // 1, du, dv, du*du, du*dv, dv*dv
++    double coefficient[kTerms][3];
++
++    static void basis(double du, double dv, double out[kTerms])
++    {
++        out[0] = 1.0, out[1] = du, out[2] = dv, out[3] = du * du, out[4] = du * dv, out[5] = dv * dv;
++    }
++
++    // Householder QR of the design matrix `rows` (kTerms + 3 columns: design
++    // then xyz) and the minimum-norm solution of the triangle by one-sided
++    // Jacobi rotations, dropping singular values below numpy's rcond.
++    void solve(std::vector<std::array<double, kTerms + 3>>& rows)
++    {
++        const size_t n = rows.size();
++        for (size_t k = 0; k < kTerms && k < n; ++k) {
++            double squared = 0.0;
++            for (size_t i = k; i < n; ++i)
++                squared += rows[i][k] * rows[i][k];
++            const double alpha = rows[k][k] > 0 ? -std::sqrt(squared) : std::sqrt(squared);
++            if (alpha == 0.0)
++                continue;
++            const double head = rows[k][k] - alpha;  // reflector (head, rows[k+1..][k])
++            const double scale = -1.0 / (alpha * head);
++            double sum[kTerms + 3] = {};
++            for (size_t c = k + 1; c < kTerms + 3; ++c)
++                sum[c] = head * rows[k][c];
++            for (size_t i = k + 1; i < n; ++i)
++                for (size_t c = k + 1; c < kTerms + 3; ++c)
++                    sum[c] += rows[i][k] * rows[i][c];
++            for (size_t c = k + 1; c < kTerms + 3; ++c)
++                rows[k][c] -= scale * sum[c] * head;
++            for (size_t i = k + 1; i < n; ++i)
++                for (size_t c = k + 1; c < kTerms + 3; ++c)
++                    rows[i][c] -= scale * sum[c] * rows[i][k];
++            rows[k][k] = alpha;
++            for (size_t i = k + 1; i < n; ++i)
++                rows[i][k] = 0.0;
++        }
++        const double cutoff = std::numeric_limits<double>::epsilon()
++            * static_cast<double>(std::max<size_t>(n, kTerms));
++        // R = U S V^T by rotating the columns of R until they are orthogonal.
++        double a[kTerms][kTerms] = {}, v[kTerms][kTerms] = {}, rhs[kTerms][3] = {};
++        for (size_t i = 0; i < kTerms; ++i) {
++            v[i][i] = 1.0;
++            for (size_t j = i; i < n && j < kTerms; ++j)
++                a[i][j] = rows[i][j];
++            for (size_t c = 0; i < n && c < 3; ++c)
++                rhs[i][c] = rows[i][kTerms + c];
++        }
++        for (int sweep = 0; sweep < 60; ++sweep) {
++            bool rotated = false;
++            for (int p = 0; p < kTerms; ++p)
++                for (int q = p + 1; q < kTerms; ++q) {
++                    double pp = 0, qq = 0, pq = 0;
++                    for (int i = 0; i < kTerms; ++i)
++                        pp += a[i][p] * a[i][p], qq += a[i][q] * a[i][q], pq += a[i][p] * a[i][q];
++                    if (pq == 0.0 || std::abs(pq) <= 1e-16 * std::sqrt(pp * qq))
++                        continue;
++                    rotated = true;
++                    const double tau = (qq - pp) / (2.0 * pq);
++                    const double t = (tau >= 0 ? 1.0 : -1.0) / (std::abs(tau) + std::sqrt(1.0 + tau * tau));
++                    const double c = 1.0 / std::sqrt(1.0 + t * t), s = c * t;
++                    for (int i = 0; i < kTerms; ++i) {
++                        const double ap = a[i][p], vp = v[i][p];
++                        a[i][p] = c * ap - s * a[i][q], a[i][q] = s * ap + c * a[i][q];
++                        v[i][p] = c * vp - s * v[i][q], v[i][q] = s * vp + c * v[i][q];
++                    }
++                }
++            if (!rotated)
++                break;
++        }
++        double squared[kTerms] = {}, largest = 0.0;
++        for (int j = 0; j < kTerms; ++j) {
++            for (int i = 0; i < kTerms; ++i)
++                squared[j] += a[i][j] * a[i][j];
++            largest = std::max(largest, squared[j]);
++        }
++        for (auto& row : coefficient)
++            std::fill(row, row + 3, 0.0);
++        for (int j = 0; j < kTerms; ++j) {
++            if (std::sqrt(squared[j]) <= cutoff * std::sqrt(largest))
++                continue;
++            for (int c = 0; c < 3; ++c) {
++                double dot = 0.0;
++                for (int i = 0; i < kTerms; ++i)
++                    dot += a[i][j] * rhs[i][c];
++                for (int i = 0; i < kTerms; ++i)
++                    coefficient[i][c] += v[i][j] * (dot / squared[j]);
++            }
++        }
++    }
++};
++
++}  // namespace vc::grow
+diff --git a/spiral-fitting/cpp/grow_track_graph/raster.hpp b/spiral-fitting/cpp/grow_track_graph/raster.hpp
+new file mode 100644
+index 00000000..c1a15ec1
+--- /dev/null
++++ b/spiral-fitting/cpp/grow_track_graph/raster.hpp
+@@ -0,0 +1,284 @@
++// rasterize, masked_gaussian_smooth and mask_folded_cells of
++// grow_track_graph.py. A raster is an image of x, y, z with -1 for "missing".
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++#include <vector>
++
++#include "delaunay.hpp"
++#include "numeric.hpp"
++#include "quadric.hpp"
++#include "trim.hpp"
++
++namespace vc::grow {
++
++struct Raster {
++    Shape shape;
++    std::vector<double> xyz;
++    int64_t valid = 0;
++};
++
++// Linear interpolation of the points over their triangulation at every raster
++// vertex that lies within support_radius of a point.
++class Rasterizer {
++public:
++    Rasterizer(const Points& points, const Triangles& mesh, double spacing, double support_radius)
++        : points_(points), mesh_(mesh), spacing_(spacing), reach_(support_radius),
++          near_(points.uv, points.xyz, points.count, support_radius / 3)
++    {
++        double hi[2] = {points.uv[0], points.uv[1]};
++        origin_[0] = hi[0], origin_[1] = hi[1];
++        for (size_t i = 0; i < 2 * points.count; ++i) {
++            origin_[i % 2] = std::min(origin_[i % 2], points.uv[i]);
++            hi[i % 2] = std::max(hi[i % 2], points.uv[i]);
++        }
++        shape_ = {static_cast<int64_t>(std::ceil((hi[1] - origin_[1]) / spacing)) + 1,
++                  static_cast<int64_t>(std::ceil((hi[0] - origin_[0]) / spacing)) + 1};
++    }
++
++    Raster run()
++    {
++        owner_.assign(shape_.size(), -1);
++        depth_.assign(shape_.size(), -kSlack);
++        for (size_t t = 0; t < mesh_.vertices.size(); ++t)
++            claim(static_cast<int32_t>(t));
++        Raster out{shape_, std::vector<double>(3 * shape_.size(), -1.0)};
++        for (int64_t row = 0; row < shape_.rows; ++row)
++            for (int64_t column = 0; column < shape_.columns; ++column) {
++                const auto at = static_cast<size_t>(row * shape_.columns + column);
++                out.valid += owner_[at] >= 0 && interpolate(owner_[at], position(row, column), &out.xyz[3 * at]);
++            }
++        return out;
++    }
++
++private:
++    // Raster vertices this close to a triangle (in voxels) may belong to it:
++    // neighbors that are too thin to be used leave gaps of rounding size.
++    static constexpr double kSlack = 1e-9;
++    static constexpr double kHullSlack = 100 * std::numeric_limits<double>::epsilon();  // as scipy
++
++    UV position(int64_t row, int64_t column) const
++    {
++        return {origin_[0] + static_cast<double>(column) * spacing_,
++                origin_[1] + static_cast<double>(row) * spacing_};
++    }
++    UV corner(int32_t t, int k) const
++    {
++        const int32_t i = mesh_.vertices[static_cast<size_t>(t)][static_cast<size_t>(k)];
++        return {points_.uv[2 * i], points_.uv[2 * i + 1]};
++    }
++    static double cross(const UV& a, const UV& b, const UV& c)
++    {
++        return (b.u - a.u) * (c.v - a.v) - (b.v - a.v) * (c.u - a.u);
++    }
++
++    // Assigns the raster vertices inside triangle t, unless they lie deeper
++    // in another one (possible on shared edges only).
++    void claim(int32_t t)
++    {
++        const std::array<UV, 3> p{corner(t, 0), corner(t, 1), corner(t, 2)};
++        const auto [v_lo, v_hi] = std::minmax({p[0].v, p[1].v, p[2].v});
++        const auto row0 = first_above(v_lo - origin_[1]), row1 = last_below(v_hi - origin_[1], shape_.rows);
++        if (row0 > row1)
++            return;
++        const auto [u_lo, u_hi] = std::minmax({p[0].u, p[1].u, p[2].u});
++        const auto column0 = first_above(u_lo - origin_[0]), column1 = last_below(u_hi - origin_[0], shape_.columns);
++        if (column0 > column1)
++            return;
++        std::array<double, 3> length;
++        for (int k = 0; k < 3; ++k)
++            length[k] = std::hypot(p[(k + 1) % 3].u - p[k].u, p[(k + 1) % 3].v - p[k].v);
++        const double longest = std::max({length[0], length[1], length[2]});
++        if (!(cross(p[0], p[1], p[2]) > kSlack * longest * longest))
++            return;
++        for (int64_t row = row0; row <= row1; ++row) {
++            const double v = position(row, 0).v;
++            double lo = u_lo, hi = u_hi;
++            for (int k = 0; k < 3; ++k) {
++                const UV &a = p[k], &b = p[(k + 1) % 3];
++                const double height = b.v - a.v;
++                if (std::abs(height) <= kSlack || v < std::min(a.v, b.v) - kSlack
++                    || v > std::max(a.v, b.v) + kSlack)
++                    continue;
++                const double u = a.u + std::clamp((v - a.v) / height, 0.0, 1.0) * (b.u - a.u);
++                if (height > 0)  // the interior lies left of the edge
++                    hi = std::min(hi, u);
++                else
++                    lo = std::max(lo, u);
++            }
++            // One vertex more on both sides, for the exact test to decide.
++            const int64_t begin = std::max(column0, first_above(lo - origin_[0]) - 1);
++            const int64_t end = std::min(column1, last_below(hi - origin_[0], shape_.columns) + 1);
++            for (int64_t column = begin; column <= end; ++column) {
++                const UV q = position(row, column);
++                double depth = kUnbounded;
++                for (int k = 0; k < 3; ++k)
++                    depth = std::min(depth, cross(p[k], p[(k + 1) % 3], q) / length[k]);
++                const auto at = static_cast<size_t>(row * shape_.columns + column);
++                if (depth > depth_[at]) {
++                    depth_[at] = depth;
++                    owner_[at] = t;
++                }
++            }
++        }
++    }
++    int64_t first_above(double offset) const
++    {
++        return std::max<int64_t>(0, static_cast<int64_t>(std::ceil((offset - kSlack) / spacing_)));
++    }
++    int64_t last_below(double offset, int64_t size) const
++    {
++        return std::min(size - 1, static_cast<int64_t>(std::floor((offset + kSlack) / spacing_)));
++    }
++
++    // The value at q in triangle t; false when q is outside the hull or too
++    // far from every point.
++    bool interpolate(int32_t t, const UV& q, double* xyz) const
++    {
++        const std::array<UV, 3> p{corner(t, 0), corner(t, 1), corner(t, 2)};
++        const double area = cross(p[0], p[1], p[2]);
++        std::array<double, 3> weight;  // of the vertex opposite to edge k
++        for (int k = 0; k < 3; ++k) {
++            weight[k] = cross(p[k], p[(k + 1) % 3], q) / area;
++            if (weight[k] < -kHullSlack && mesh_.neighbors[static_cast<size_t>(t)][static_cast<size_t>(k)] < 0)
++                return false;
++        }
++        if (!supported(p, q))
++            return false;
++        const auto& vertices = mesh_.vertices[static_cast<size_t>(t)];
++        for (int c = 0; c < 3; ++c)
++            xyz[c] = weight[1] * points_.xyz[3 * vertices[0] + c] + weight[2] * points_.xyz[3 * vertices[1] + c]
++                + weight[0] * points_.xyz[3 * vertices[2] + c];
++        return true;
++    }
++
++    // Is there a point within reach of q, which lies in triangle p?
++    bool supported(const std::array<UV, 3>& p, const UV& q) const
++    {
++        for (const UV& corner : p)
++            if (std::sqrt((q.u - corner.u) * (q.u - corner.u) + (q.v - corner.v) * (q.v - corner.v)) <= reach_)
++                return true;
++        // The circle around a Delaunay triangle holds no point, so no point
++        // is closer to q than the circle's edge.
++        const UV b{p[1].u - p[0].u, p[1].v - p[0].v}, c{p[2].u - p[0].u, p[2].v - p[0].v};
++        const double b2 = b.u * b.u + b.v * b.v, c2 = c.u * c.u + c.v * c.v, twice = 2 * (b.u * c.v - b.v * c.u);
++        const UV center{(c.v * b2 - b.v * c2) / twice, (b.u * c2 - c.u * b2) / twice};
++        const double gap = std::hypot(center.u, center.v)
++            - std::hypot(q.u - p[0].u - center.u, q.v - p[0].v - center.v);
++        if (gap > reach_ * (1 + 1e-6))
++            return false;
++        return near_.any_within(q.u, q.v, reach_);
++    }
++
++    const Points points_;
++    const Triangles& mesh_;
++    double spacing_, reach_;
++    NeighborGrid near_;
++    double origin_[2];
++    Shape shape_;
++    std::vector<int32_t> owner_;  // triangle per raster vertex
++    std::vector<double> depth_;   // its distance from the triangle's border
++};
++
++// Smooths the valid vertices without bleeding missing ones into them.
++inline void masked_gaussian_smooth(double* xyz, Shape shape, GaussianFilter smooth)
++{
++    std::vector<double> image(4 * shape.size(), 0.0), blurred(4 * shape.size());  // weight, x, y, z
++    for (size_t i = 0; i < shape.size(); ++i)
++        if (xyz[3 * i] >= 0) {
++            image[4 * i] = 1.0;
++            std::copy_n(xyz + 3 * i, 3, &image[4 * i + 1]);
++        }
++    smooth.apply(image.data(), blurred.data(), shape, 4);
++    for (size_t i = 0; i < shape.size(); ++i) {
++        const double weight = blurred[4 * i];
++        if (image[4 * i] > 0 && weight > 1e-6)
++            for (size_t c = 0; c < 3; ++c)
++                xyz[3 * i + c] = blurred[4 * i + 1 + c] / std::max(weight, 1e-6);
++    }
++}
++
++// Removes the corners of cells whose normal opposes the smoothed normal field;
++// returns how many valid vertices that were.
++inline int64_t mask_folded_cells(double* xyz, Shape shape, int dilate, GaussianFilter smooth)
++{
++    const Shape cells{std::max<int64_t>(0, shape.rows - 1), std::max<int64_t>(0, shape.columns - 1)};
++    const int64_t columns = shape.columns;
++    std::vector<double> normal(3 * cells.size(), 0.0), blurred(3 * cells.size());
++    std::vector<uint8_t> good(cells.size(), 0), bad(shape.size(), 0);
++    for (int64_t row = 0; row < cells.rows; ++row)
++        for (int64_t column = 0; column < cells.columns; ++column) {
++            const double* p = xyz + 3 * (row * columns + column);
++            const double *right = p + 3, *below = p + 3 * columns;
++            if (!(p[0] >= 0 && right[0] >= 0 && below[0] >= 0 && below[3] >= 0))
++                continue;
++            const double du[3] = {right[0] - p[0], right[1] - p[1], right[2] - p[2]};
++            const double dv[3] = {below[0] - p[0], below[1] - p[1], below[2] - p[2]};
++            const double n[3] = {du[1] * dv[2] - du[2] * dv[1], du[2] * dv[0] - du[0] * dv[2],
++                                 du[0] * dv[1] - du[1] * dv[0]};
++            const double size = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
++            const auto at = static_cast<size_t>(row * cells.columns + column);
++            good[at] = size > 0;
++            for (size_t c = 0; c < 3 && size > 0; ++c)
++                normal[3 * at + c] = n[c] / size;
++        }
++    smooth.apply(normal.data(), blurred.data(), cells, 3);
++    for (int64_t row = 0; row < cells.rows; ++row)
++        for (int64_t column = 0; column < cells.columns; ++column) {
++            const auto at = static_cast<size_t>(row * cells.columns + column);
++            if (!good[at])
++                continue;
++            const double *n = &normal[3 * at], *mean = &blurred[3 * at];
++            const double size = std::sqrt(mean[0] * mean[0] + mean[1] * mean[1] + mean[2] * mean[2]);
++            const double dot = n[0] * mean[0] + n[1] * mean[1] + n[2] * mean[2];
++            if (size > 1e-6 && dot / std::max(size, 1e-6) < 0.3) {
++                const auto corner = static_cast<size_t>(row * columns + column);
++                bad[corner] = bad[corner + 1] = bad[corner + columns] = bad[corner + columns + 1] = 1;
++            }
++        }
++    for (int pass = 0; pass < dilate; ++pass) {  // binary_dilation
++        const std::vector<uint8_t> before = bad;
++        for (int64_t row = 0; row < shape.rows; ++row)
++            for (int64_t column = 0; column < columns; ++column) {
++                const auto at = static_cast<size_t>(row * columns + column);
++                bad[at] |= (row > 0 && before[at - columns]) || (row + 1 < shape.rows && before[at + columns])
++                    || (column > 0 && before[at - 1]) || (column + 1 < columns && before[at + 1]);
++            }
++    }
++    int64_t masked = 0;
++    for (size_t i = 0; i < shape.size(); ++i) {
++        if (!bad[i])
++            continue;
++        masked += xyz[3 * i] >= 0;
++        std::fill_n(xyz + 3 * i, 3, -1.0);
++    }
++    return masked;
++}
++
++// Do all points lie on one line, up to rounding?
++inline bool nearly_collinear(const Points& points)
++{
++    const auto at = [&](size_t i) { return UV{points.uv[2 * i], points.uv[2 * i + 1]}; };
++    const auto farthest_from = [&](const UV& from) {
++        size_t best = 0;
++        double distance = -1.0;
++        for (size_t i = 0; i < points.count; ++i) {
++            const double d = std::hypot(at(i).u - from.u, at(i).v - from.v);
++            if (d > distance)
++                distance = d, best = i;
++        }
++        return at(best);
++    };
++    const UV a = farthest_from(at(0)), b = farthest_from(a);
++    const double length = std::hypot(b.u - a.u, b.v - a.v);
++    for (size_t i = 0; i < points.count; ++i)
++        if (std::abs((b.u - a.u) * (at(i).v - a.v) - (b.v - a.v) * (at(i).u - a.u)) > 1e-9 * length * length)
++            return false;
++    return true;
++}
++
++}  // namespace vc::grow
+diff --git a/spiral-fitting/cpp/grow_track_graph/refine.hpp b/spiral-fitting/cpp/grow_track_graph/refine.hpp
+new file mode 100644
+index 00000000..646cc652
+--- /dev/null
++++ b/spiral-fitting/cpp/grow_track_graph/refine.hpp
+@@ -0,0 +1,90 @@
++// GraphLatticeGrower.refine_uv.
++#pragma once
++
++#include <algorithm>
++#include <bit>
++#include <cmath>
++#include <cstdint>
++#include <unordered_map>
++#include <vector>
++
++#include "lattice.hpp"
++#include "lsqr.hpp"
++#include "numeric.hpp"
++
++namespace vc::grow {
++
++struct RefineStats { size_t nodes; double median_shift, p95_shift; };
++
++// Global least-squares pass over the anchor graph: anchors shared by tracks
++// are one node, consecutive anchors demand an arclength step in the parallel
++// coordinate and none in the transverse one.
++template <typename MakeVector>
++RefineStats refine_uv(GraphLatticeGrower& grower, MakeVector&& make_vector,
++                      double transverse_weight = 0.25, double stay_weight = 0.05)
++{
++    struct UV { double u, v; bool operator==(const UV&) const = default; };
++    struct Hash {
++        size_t operator()(const UV& key) const
++        {
++            // + 0.0 folds -0.0 into 0.0, which compare equal.
++            const auto a = std::bit_cast<uint64_t>(key.u + 0.0), b = std::bit_cast<uint64_t>(key.v + 0.0);
++            return (a ^ (b * 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull >> 16;
++        }
++    };
++    std::unordered_map<UV, int32_t, Hash> node_of;
++    std::vector<UV> current;
++    std::vector<int32_t> nodes;
++    std::vector<Difference> rows[2];
++    for (const int32_t track : grower.accepted()) {
++        const TrackUV& tuv = grower.track_uv(track);
++        for (size_t i = 0; i < tuv.anchors.size(); ++i) {
++            const Anchor& b = tuv.anchors[i];
++            const auto [found, fresh] = node_of.try_emplace({b.u, b.v}, static_cast<int32_t>(current.size()));
++            if (fresh)
++                current.push_back({b.u, b.v});
++            nodes.push_back(found->second);
++            if (!i)
++                continue;
++            const Anchor& a = tuv.anchors[i - 1];
++            const int32_t n1 = nodes[nodes.size() - 2], n2 = nodes.back();
++            const double ds = b.s - a.s;
++            if (n1 == n2 || ds <= 0)
++                continue;
++            const UV &from = current[n1], &to = current[n2];
++            const double step = tuv.family == 0 ? to.u - from.u : to.v - from.v;
++            const int parallel = tuv.family == 0 ? 0 : 1;
++            rows[parallel].push_back({n2, n1, 1.0, (step >= 0 ? 1.0 : -1.0) * ds});
++            rows[1 - parallel].push_back({n2, n1, transverse_weight, 0.0});
++        }
++    }
++    const size_t n = current.size();
++    std::vector<double> refined[2];
++    for (int coord = 0; coord < 2; ++coord) {
++        const NumpyVector u = make_vector(rows[coord].size() + n), v = make_vector(n);
++        double* b = u.data;
++        for (const Difference& row : rows[coord])
++            *b++ = row.weight * row.target;
++        for (const UV& node : current)
++            *b++ = stay_weight * (coord == 0 ? node.u : node.v);
++        refined[coord] = DifferenceLsqr(rows[coord], stay_weight, u, v).solve();
++    }
++    size_t at = 0;
++    for (const int32_t track : grower.accepted())
++        for (Anchor& anchor : grower.track_uv(track).anchors) {
++            const int32_t node = nodes[at++];
++            anchor.u = refined[0][node];
++            anchor.v = refined[1][node];
++        }
++    std::vector<double> shift(n);
++    for (size_t i = 0; i < n; ++i) {
++        const double du = refined[0][i] - current[i].u, dv = refined[1][i] - current[i].v;
++        shift[i] = std::sqrt(du * du + dv * dv);
++    }
++    std::sort(shift.begin(), shift.end());
++    if (!n)
++        return {0, 0.0, 0.0};
++    return {n, n % 2 ? shift[n / 2] : (shift[n / 2 - 1] + shift[n / 2]) / 2, quantile(shift, 0.95)};
++}
++
++}  // namespace vc::grow
+diff --git a/spiral-fitting/cpp/grow_track_graph/slim_mesh.hpp b/spiral-fitting/cpp/grow_track_graph/slim_mesh.hpp
+new file mode 100644
+index 00000000..831c1a32
+--- /dev/null
++++ b/spiral-fitting/cpp/grow_track_graph/slim_mesh.hpp
+@@ -0,0 +1,94 @@
++// slim_reparameterize around the solver: the triangle mesh of the decimated
++// raster, and how much a flattening distorts it.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <stdexcept>
++#include <utility>
++#include <vector>
++
++#include "numeric.hpp"
++
++namespace vc::grow {
++
++struct SlimMesh {
++    std::vector<double> xyz;  // (vertices, 3)
++    std::vector<double> uv;   // (vertices, 2), the raster position
++    std::vector<int32_t> faces;  // (faces, 3): all upper left triangles, then all lower right ones
++
++    size_t vertex_count() const { return uv.size() / 2; }
++    size_t face_count() const { return faces.size() / 3; }
++
++    SlimMesh(const double* grid, Shape shape, double spacing, int decimate)
++    {
++        const int64_t rows = (shape.rows + decimate - 1) / decimate;
++        const int64_t columns = (shape.columns + decimate - 1) / decimate;
++        std::vector<int32_t> id(static_cast<size_t>(rows * columns), -1);
++        for (int64_t r = 0; r < rows; ++r)
++            for (int64_t c = 0; c < columns; ++c) {
++                const double* p = grid + 3 * decimate * (r * shape.columns + c);
++                if (!(p[0] >= 0))
++                    continue;
++                id[static_cast<size_t>(r * columns + c)] = static_cast<int32_t>(vertex_count());
++                xyz.insert(xyz.end(), p, p + 3);
++                uv.push_back(static_cast<double>(c) * spacing * decimate);
++                uv.push_back(static_cast<double>(r) * spacing * decimate);
++            }
++        std::vector<int32_t> lower;
++        for (int64_t r = 0; r + 1 < rows; ++r)
++            for (int64_t c = 0; c + 1 < columns; ++c) {
++                const int32_t* top = id.data() + r * columns + c;
++                const int32_t* bottom = top + columns;
++                if (std::min({top[0], top[1], bottom[0], bottom[1]}) < 0)
++                    continue;
++                faces.insert(faces.end(), {top[0], top[1], bottom[0]});
++                lower.insert(lower.end(), {top[1], bottom[1], bottom[0]});
++            }
++        faces.insert(faces.end(), lower.begin(), lower.end());
++    }
++
++    // Mean and 95th percentile over the faces of s1^2 + s2^2 + 1/s1^2 + 1/s2^2,
++    // with s the singular values of the map from `flat` to xyz.
++    std::pair<double, double> distortion(const double* flat) const
++    {
++        std::vector<double> energy;
++        energy.reserve(face_count());
++        double sum = 0.0;
++        for (size_t f = 0; f < faces.size(); f += 3) {
++            const int32_t* v = faces.data() + f;
++            const double *q0 = flat + 2 * v[0], *q1 = flat + 2 * v[1], *q2 = flat + 2 * v[2];
++            const double a = q1[0] - q0[0], b = q2[0] - q0[0], c = q1[1] - q0[1], d = q2[1] - q0[1];
++            const double det = a * d - b * c;
++            if (!(std::abs(det) > 1e-9))
++                continue;
++            const double *p0 = xyz.data() + 3 * v[0], *p1 = xyz.data() + 3 * v[1], *p2 = xyz.data() + 3 * v[2];
++            std::array<double, 3> ju, jv;  // the columns of the 3x2 Jacobian
++            for (size_t k = 0; k < 3; ++k) {
++                const double e = p1[k] - p0[k], g = p2[k] - p0[k];
++                ju[k] = (e * d - g * c) / det;
++                jv[k] = (g * a - e * b) / det;
++            }
++            const double uu = ju[0] * ju[0] + ju[1] * ju[1] + ju[2] * ju[2];
++            const double vv = jv[0] * jv[0] + jv[1] * jv[1] + jv[2] * jv[2];
++            const double uv_ = ju[0] * jv[0] + ju[1] * jv[1] + ju[2] * jv[2];
++            const double nx = ju[1] * jv[2] - ju[2] * jv[1], ny = ju[2] * jv[0] - ju[0] * jv[2],
++                         nz = ju[0] * jv[1] - ju[1] * jv[0];
++            const double half = 0.5 * (uu + vv);
++            const double s1 = std::sqrt(half + std::hypot(0.5 * (uu - vv), uv_));
++            const double s2 = s1 > 0 ? std::sqrt(nx * nx + ny * ny + nz * nz) / s1 : 0.0;
++            const double r1 = 1.0 / std::max(s1, 1e-9), r2 = 1.0 / std::max(s2, 1e-9);
++            energy.push_back((s1 * s1 + r1 * r1) + (s2 * s2 + r2 * r2));
++            sum += energy.back();
++        }
++        if (energy.empty())  // numpy's words for the percentile of nothing
++            throw std::out_of_range("index -1 is out of bounds for axis 0 with size 0");
++        const double count = static_cast<double>(energy.size());
++        std::sort(energy.begin(), energy.end());
++        return {sum / count, quantile(energy, 0.95)};
++    }
++};
++
++}  // namespace vc::grow
+diff --git a/spiral-fitting/cpp/grow_track_graph/trim.hpp b/spiral-fitting/cpp/grow_track_graph/trim.hpp
+new file mode 100644
+index 00000000..e31f9401
+--- /dev/null
++++ b/spiral-fitting/cpp/grow_track_graph/trim.hpp
+@@ -0,0 +1,410 @@
++// The point trims of grow_track_graph.py: trim_offsheet_points,
++// z_consistency_trim, irls_trim, and sheet_thickness_stats.
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++#include <stdexcept>
++#include <utility>
++#include <vector>
++
++#include "numeric.hpp"
++
++namespace vc::grow {
++
++using Mask = std::vector<uint8_t>;
++
++struct Points {
++    const double* uv;
++    const double* xyz;
++    size_t count;
++};
++
++// A UV raster whose origin is the smallest UV of the kept points.
++class UvGrid {
++public:
++    UvGrid(const Points& points, const Mask& keep, double cell) : cell_(cell)
++    {
++        std::array<double, 2> hi{-kUnbounded, -kUnbounded};
++        for (size_t i = 0; i < points.count; ++i) {
++            if (!keep[i])
++                continue;
++            for (int c = 0; c < 2; ++c) {
++                origin[c] = std::min(origin[c], points.uv[2 * i + c]);
++                hi[c] = std::max(hi[c], points.uv[2 * i + c]);
++            }
++        }
++        shape = {static_cast<int64_t>((hi[1] - origin[1]) / cell_) + 1,
++                 static_cast<int64_t>((hi[0] - origin[0]) / cell_) + 1};
++    }
++    int64_t column(double u) const { return index(u - origin[0], shape.columns); }
++    int64_t row(double v) const { return index(v - origin[1], shape.rows); }
++    size_t cell_of(const double* uv) const
++    {
++        return static_cast<size_t>(row(uv[1]) * shape.columns + column(uv[0]));
++    }
++
++    std::array<double, 2> origin{kUnbounded, kUnbounded};  // u, v
++    Shape shape;
++
++private:
++    int64_t index(double offset, int64_t size) const
++    {
++        return std::clamp<int64_t>(static_cast<int64_t>(offset / cell_), 0, size - 1);
++    }
++    double cell_;
++};
++
++// _contiguous_track_groups: [begin, end) of every track's block of points.
++inline std::vector<std::pair<size_t, size_t>> track_groups(const int64_t* ids, size_t count)
++{
++    std::vector<std::pair<size_t, size_t>> groups;
++    std::vector<int64_t> seen;
++    for (size_t begin = 0, i = 1; i <= count; ++i)
++        if (i == count || ids[i] != ids[begin]) {
++            groups.emplace_back(begin, i);
++            seen.push_back(ids[begin]);
++            begin = i;
++        }
++    std::sort(seen.begin(), seen.end());
++    if (std::adjacent_find(seen.begin(), seen.end()) != seen.end())
++        throw std::invalid_argument("points of a track are not contiguous");
++    return groups;
++}
++
++// median_filter(residual, size=min(window, n)) <= tolerance along every
++// track. The median is within tolerance when more than half of the window is,
++// so counting replaces sorting.
++inline bool keep_sustained(const Mask& within, const std::vector<std::pair<size_t, size_t>>& groups,
++                           int window, Mask& keep)
++{
++    bool any = false;
++    for (const auto& [begin, end] : groups) {
++        const uint8_t* in = &within[begin];
++        const auto n = static_cast<int64_t>(end - begin);
++        const int64_t size = n < 3 ? 1 : std::min<int64_t>(window, n);
++        const int64_t before = size / 2, after = size - before - 1;
++        int64_t count = 0;
++        for (int64_t i = -before; i <= after; ++i)
++            count += in[reflect(i, n)];
++        for (int64_t i = 0;; ++i) {
++            keep[begin + static_cast<size_t>(i)] = count > size / 2;
++            any |= count > size / 2;
++            if (i + 1 == n)
++                break;
++            const int64_t entering = i + 1 + after, leaving = i - before;
++            count += in[entering < n ? entering : reflect(entering, n)];
++            count -= in[leaving >= 0 ? leaving : reflect(leaving, n)];
++        }
++    }
++    return any;
++}
++
++// _median_reference: per 8-unit cell the componentwise median of the kept
++// points, smoothed over 3 x 3 cells. NaN where there is no consensus.
++inline std::array<std::vector<double>, 3> median_reference(const Points& points, const Mask& keep,
++                                                           const UvGrid& grid)
++{
++    const size_t cells = grid.shape.size();
++    std::vector<uint32_t> first(cells + 1, 0), cell(points.count);
++    for (size_t i = 0; i < points.count; ++i)
++        if (keep[i])
++            ++first[(cell[i] = static_cast<uint32_t>(grid.cell_of(points.uv + 2 * i))) + 1];
++    for (size_t c = 0; c < cells; ++c)
++        first[c + 1] += first[c];
++    std::vector<uint32_t> next(first.begin(), first.end() - 1);
++    std::array<std::vector<double>, 3> reference;
++    std::vector<double> sorted(first.back());
++    std::vector<double> weight(cells, 0.0);
++    for (int axis = 0; axis < 3; ++axis) {
++        std::copy(first.begin(), first.end() - 1, next.begin());
++        for (size_t i = 0; i < points.count; ++i)
++            if (keep[i])
++                sorted[next[cell[i]]++] = points.xyz[3 * i + axis];
++        std::vector<double>& image = reference[axis];
++        image.assign(cells, 0.0);
++        for (size_t c = 0; c < cells; ++c) {
++            if (first[c] == first[c + 1])
++                continue;
++            const auto begin = sorted.begin() + first[c], end = sorted.begin() + first[c + 1];
++            const auto middle = begin + (end - begin) / 2;
++            std::nth_element(begin, middle, end);
++            image[c] = *middle;
++            weight[c] = 1.0;
++        }
++        uniform_filter3(image.data(), grid.shape);
++    }
++    uniform_filter3(weight.data(), grid.shape);
++    for (auto& image : reference)
++        for (size_t c = 0; c < cells; ++c)
++            image[c] = weight[c] > 0 ? image[c] / std::max(weight[c], 1e-12)
++                                     : std::numeric_limits<double>::quiet_NaN();
++    return reference;
++}
++
++inline Mask trim_offsheet_points(const Points& points, const int64_t* track_ids, double residual_tol,
++                                 int iterations, int window)
++{
++    const auto groups = track_groups(track_ids, points.count);
++    Mask keep(points.count, 1), within(points.count);
++    for (int pass = 0; pass < iterations; ++pass) {
++        const UvGrid grid(points, keep, 8.0);
++        const auto reference = median_reference(points, keep, grid);
++        for (size_t i = 0; i < points.count; ++i) {
++            const size_t cell = grid.cell_of(points.uv + 2 * i);
++            const double dx = points.xyz[3 * i] - reference[0][cell];
++            const double dy = points.xyz[3 * i + 1] - reference[1][cell];
++            const double dz = points.xyz[3 * i + 2] - reference[2][cell];
++            // No consensus (NaN) is no evidence against the point.
++            within[i] = !(std::sqrt(dx * dx + dy * dy + dz * dz) > residual_tol);
++        }
++        if (!keep_sustained(within, groups, window, keep))
++            throw std::runtime_error("all points trimmed; residual_tol too strict");
++    }
++    return keep;
++}
++
++inline Mask z_consistency_trim(const Points& points, const int64_t* track_ids, double cell, double tol,
++                               int window, GaussianFilter smooth)
++{
++    const auto groups = track_groups(track_ids, points.count);
++    Mask keep(points.count, 1), within(points.count);
++    const UvGrid grid(points, keep, cell);
++    const size_t cells = grid.shape.size();
++    std::vector<double> binned(2 * cells), smoothed(2 * cells);  // weight and sum of z - v
++    std::vector<uint32_t> flat(points.count);
++    for (size_t i = 0; i < points.count; ++i)
++        flat[i] = static_cast<uint32_t>(grid.cell_of(points.uv + 2 * i));
++    for (int pass = 0; pass < 2; ++pass) {
++        std::fill(binned.begin(), binned.end(), 0.0);
++        for (size_t i = 0; i < points.count; ++i)
++            if (keep[i]) {
++                binned[2 * flat[i]] += 1.0;
++                binned[2 * flat[i] + 1] += points.xyz[3 * i + 2] - points.uv[2 * i + 1];
++            }
++        smooth.apply(binned.data(), smoothed.data(), grid.shape, 2);
++        for (size_t i = 0; i < points.count; ++i) {
++            const double w = points.xyz[3 * i + 2] - points.uv[2 * i + 1], mass = smoothed[2 * flat[i]];
++            const double reference = mass > 1e-6 ? smoothed[2 * flat[i] + 1] / std::max(mass, 1e-6) : 0.0;
++            within[i] = std::abs(w - reference) <= tol;
++        }
++        keep_sustained(within, groups, window, keep);
++    }
++    return keep;
++}
++
++// Solves the symmetric 3 x 3 system for three right-hand sides by elimination
++// with row pivoting; returns the determinant.
++inline double solve3(double a[3][3], double b[3][3])
++{
++    double determinant = 1.0;
++    for (int k = 0; k < 3; ++k) {
++        int pivot = k;
++        for (int i = k + 1; i < 3; ++i)
++            if (std::abs(a[i][k]) > std::abs(a[pivot][k]))
++                pivot = i;
++        if (pivot != k) {
++            std::swap_ranges(a[k], a[k] + 3, a[pivot]);
++            std::swap_ranges(b[k], b[k] + 3, b[pivot]);
++            determinant = -determinant;
++        }
++        determinant *= a[k][k];
++        if (a[k][k] == 0.0)
++            return 0.0;
++        for (int i = k + 1; i < 3; ++i) {
++            const double factor = a[i][k] / a[k][k];
++            for (int j = k + 1; j < 3; ++j)
++                a[i][j] -= factor * a[k][j];
++            for (int c = 0; c < 3; ++c)
++                b[i][c] -= factor * b[k][c];
++        }
++    }
++    for (int k = 2; k >= 0; --k)
++        for (int c = 0; c < 3; ++c) {
++            for (int j = k + 1; j < 3; ++j)
++                b[k][c] -= a[k][j] * b[j][c];
++            b[k][c] /= a[k][k];
++        }
++    return determinant;
++}
++
++// The plane (value, d/du, d/dv) of x, y and z from a cell's smoothed moments;
++// their weighted mean where the points around the cell do not span a plane.
++inline std::array<double, 9> fit_plane(const std::array<double, 16>& m)
++{
++    double design[3][3] = {{m[0], m[1], m[2]}, {m[1], m[3], m[4]}, {m[2], m[4], m[5]}};
++    double rhs[3][3];
++    for (size_t axis = 0; axis < 3; ++axis)
++        for (size_t k = 0; k < 3; ++k)
++            rhs[k][axis] = m[6 + 3 * axis + k];
++    const double mass = m[0], scale = std::max(mass, 1.0);
++    const double determinant = solve3(design, rhs);
++    const bool spanned = mass > 1e-8 && std::abs(determinant) > 1e-6 * (scale * scale * scale);
++    std::array<double, 9> plane;
++    for (size_t axis = 0; axis < 3; ++axis) {
++        plane[3 * axis] = spanned ? rhs[0][axis] : mass > 1e-8 ? m[6 + 3 * axis] / mass : 0.0;
++        plane[3 * axis + 1] = spanned ? rhs[1][axis] : 0.0;
++        plane[3 * axis + 2] = spanned ? rhs[2][axis] : 0.0;
++    }
++    return plane;
++}
++
++// Robust local planes xyz ~ (1, du, dv) per cell. Only cells that hold points
++// are solved, and only what they need is smoothed.
++inline Mask irls_trim(const Points& points, double cell, int iterations, double tau, double residual_tol,
++                      GaussianFilter smooth)
++{
++    constexpr size_t kMoments = 16;  // 6 of (1, du, dv), then (1, du, dv) * x, y, z; the last is unused
++    const UvGrid grid(points, Mask(points.count, 1), cell);
++    const size_t cells = grid.shape.size();
++    const int64_t columns = grid.shape.columns;
++    std::vector<uint32_t> flat(points.count);
++    std::vector<std::array<double, 2>> offset(points.count);
++    std::vector<uint8_t> occupied(cells, 0);
++    for (size_t i = 0; i < points.count; ++i) {
++        const double* uv = points.uv + 2 * i;
++        const int64_t row = grid.row(uv[1]), column = grid.column(uv[0]);
++        flat[i] = static_cast<uint32_t>(row * columns + column);
++        offset[i] = {uv[0] - (grid.origin[0] + (static_cast<double>(column) + 0.5) * cell),
++                     uv[1] - (grid.origin[1] + (static_cast<double>(row) + 0.5) * cell)};
++        occupied[flat[i]] = 1;
++    }
++    std::vector<double> weight(points.count, 1.0), binned(kMoments * cells);
++    std::vector<std::array<double, 9>> planes(cells);
++    Mask keep(points.count);
++    for (int iteration = 0; iteration < iterations; ++iteration) {
++        std::fill(binned.begin(), binned.end(), 0.0);
++        for (size_t i = 0; i < points.count; ++i) {
++            const double du = offset[i][0], dv = offset[i][1], w = weight[i];
++            const double* xyz = points.xyz + 3 * i;
++            const double terms[kMoments] = {1.0, du, dv, du * du, du * dv, dv * dv,
++                xyz[0], xyz[0] * du, xyz[0] * dv, xyz[1], xyz[1] * du, xyz[1] * dv,
++                xyz[2], xyz[2] * du, xyz[2] * dv, 0.0};
++            double* moments = &binned[kMoments * flat[i]];
++            for (size_t k = 0; k < kMoments; ++k)
++                moments[k] += w * terms[k];
++        }
++        for (int64_t row = 0; row < grid.shape.rows; ++row) {
++            const uint8_t* here = occupied.data() + row * columns;
++            const int64_t first = std::find(here, here + columns, 1) - here;
++            int64_t last = columns;
++            while (last > first && !here[last - 1])
++                --last;
++            if (first == last)
++                continue;
++            smooth.down(binned.data(), grid.shape, kMoments, row, first, last);
++            for (int64_t c = first; c < last; ++c)
++                if (here[c]) {
++                    std::array<double, kMoments> moments;
++                    smooth.along(c, c + 1, moments.data());
++                    planes[static_cast<size_t>(row * columns + c)] = fit_plane(moments);
++                }
++        }
++        for (size_t i = 0; i < points.count; ++i) {
++            const std::array<double, 9>& k = planes[flat[i]];
++            double squared = 0.0;
++            for (size_t axis = 0; axis < 3; ++axis) {
++                const double d = points.xyz[3 * i + axis]
++                    - (k[3 * axis] + k[3 * axis + 1] * offset[i][0] + k[3 * axis + 2] * offset[i][1]);
++                squared += d * d;
++            }
++            const double residual = std::sqrt(squared), relative = residual / tau;
++            weight[i] = 1.0 / (1.0 + relative * relative);
++            keep[i] = residual <= residual_tol;
++        }
++    }
++    return keep;
++}
++
++// The unit eigenvector of the smallest eigenvalue of a symmetric matrix.
++inline std::array<double, 3> thinnest_axis(double a[3][3])
++{
++    double v[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
++    for (int sweep = 0; sweep < 30; ++sweep) {
++        const double off = std::abs(a[0][1]) + std::abs(a[0][2]) + std::abs(a[1][2]);
++        if (off <= 1e-17 * (std::abs(a[0][0]) + std::abs(a[1][1]) + std::abs(a[2][2])))
++            break;
++        for (int p = 0; p < 2; ++p)
++            for (int q = p + 1; q < 3; ++q) {
++                if (a[p][q] == 0.0)
++                    continue;
++                const double theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
++                const double t = (theta >= 0 ? 1.0 : -1.0) / (std::abs(theta) + std::sqrt(theta * theta + 1.0));
++                const double c = 1.0 / std::sqrt(t * t + 1.0), s = t * c;
++                for (int k = 0; k < 3; ++k) {
++                    const double kp = a[k][p], kq = a[k][q];
++                    a[k][p] = c * kp - s * kq, a[k][q] = s * kp + c * kq;
++                }
++                for (int k = 0; k < 3; ++k) {
++                    const double pk = a[p][k], qk = a[q][k];
++                    a[p][k] = c * pk - s * qk, a[q][k] = s * pk + c * qk;
++                    const double kp = v[k][p], kq = v[k][q];
++                    v[k][p] = c * kp - s * kq, v[k][q] = s * kp + c * kq;
++                }
++            }
++    }
++    const int least = a[0][0] <= a[1][1] ? (a[0][0] <= a[2][2] ? 0 : 2) : (a[1][1] <= a[2][2] ? 1 : 2);
++    return {v[0][least], v[1][least], v[2][least]};
++}
++
++struct Thickness { int64_t cells = 0, thick = 0; };
++
++// Counts the UV cells whose points spread more than thick_tol along the local
++// normal between the 15th and 85th percentile.
++inline Thickness sheet_thickness(const Points& points, double cell, double thick_tol)
++{
++    Thickness out;
++    if (!points.count)
++        return out;
++    const auto index = [&](double value) { return static_cast<int64_t>(std::floor(value / cell)); };
++    std::array<int64_t, 2> lo{INT64_MAX, INT64_MAX}, hi{INT64_MIN, INT64_MIN};
++    for (size_t i = 0; i < points.count; ++i)
++        for (int c = 0; c < 2; ++c) {
++            lo[c] = std::min(lo[c], index(points.uv[2 * i + c]));
++            hi[c] = std::max(hi[c], index(points.uv[2 * i + c]));
++        }
++    const int64_t columns = hi[0] - lo[0] + 1;
++    std::vector<size_t> first(static_cast<size_t>(columns * (hi[1] - lo[1] + 1)) + 1, 0);
++    std::vector<uint32_t> bin(points.count);
++    for (size_t i = 0; i < points.count; ++i) {
++        bin[i] = static_cast<uint32_t>((index(points.uv[2 * i + 1]) - lo[1]) * columns
++                                       + index(points.uv[2 * i]) - lo[0]);
++        ++first[bin[i] + 1];
++    }
++    for (size_t b = 1; b < first.size(); ++b)
++        first[b] += first[b - 1];
++    std::vector<size_t> next(first.begin(), first.end() - 1);
++    std::vector<std::array<double, 3>> grouped(points.count);
++    for (size_t i = 0; i < points.count; ++i)
++        std::copy_n(points.xyz + 3 * i, 3, grouped[next[bin[i]]++].data());
++    std::vector<double> along;
++    for (size_t b = 0; b + 1 < first.size(); ++b) {
++        const size_t begin = first[b], end = first[b + 1];
++        if (end - begin < 8)
++            continue;
++        ++out.cells;
++        double mean[3] = {}, covariance[3][3] = {};
++        for (size_t i = begin; i < end; ++i)
++            for (int c = 0; c < 3; ++c)
++                mean[c] += grouped[i][c];
++        for (double& value : mean)
++            value /= static_cast<double>(end - begin);
++        for (size_t i = begin; i < end; ++i)
++            for (int r = 0; r < 3; ++r)
++                for (int c = 0; c < 3; ++c)
++                    covariance[r][c] += (grouped[i][r] - mean[r]) * (grouped[i][c] - mean[c]);
++        const std::array<double, 3> normal = thinnest_axis(covariance);
++        along.clear();
++        for (size_t i = begin; i < end; ++i)
++            along.push_back((grouped[i][0] - mean[0]) * normal[0] + (grouped[i][1] - mean[1]) * normal[1]
++                            + (grouped[i][2] - mean[2]) * normal[2]);
++        std::sort(along.begin(), along.end());
++        out.thick += quantile(along, 0.85) - quantile(along, 0.15) > thick_tol;
++    }
++    return out;
++}
++
++}  // namespace vc::grow
+diff --git a/spiral-fitting/grow_track_graph.py b/spiral-fitting/grow_track_graph.py
+index 223b7c62..1a827380 100644
+--- a/spiral-fitting/grow_track_graph.py
++++ b/spiral-fitting/grow_track_graph.py
+@@ -12,10 +12,13 @@ import ast
+ import collections
+ import dataclasses
+ import functools
++import importlib
+ import json
+ import math
++import os
+ import struct
+ import time
++import types
+ import uuid
+ import zipfile
+ from pathlib import Path
+@@ -56,6 +59,46 @@ MIN_COMPONENT_VX2 = 8000.0
+ SLIM_FINE_RASTER = False
+ SLIM_ITERATIONS = 8
+ 
++# Functions with a C++ twin of the same name and signature in the optional
++# module vc_spiral.grow_track_graph (cpp/grow_track_graph.cpp). The Python
++# versions in this file are the reference.
++NATIVE_TWINS = (
++    "GraphLatticeGrower",
++    "trim_offsheet_points",
++    "z_consistency_trim",
++    "irls_trim",
++    "sheet_thickness_stats",
++    "rasterize",
++    "masked_gaussian_smooth",
++    "mask_folded_cells",
++    "slim_reparameterize",
++)
++
++
++def _load_native_grow_track_graph():
++    """Load the optional native twins shipped with Spiral."""
++    if os.environ.get("VC_DISABLE_NATIVE_GROW_TRACK_GRAPH") == "1":
++        return None
++    try:
++        return importlib.import_module("vc_spiral.grow_track_graph")
++    except ImportError:
++        return None
++
++
++def _kernels(*, qhull: bool = False) -> types.SimpleNamespace:
++    """The hot functions of process_seed: native where built, else Python."""
++    native = _load_native_grow_track_graph()
++    if SPAN_VERIFY_TOL > 0 or SLIM_FINE_RASTER:
++        native = None  # options only the Python versions have
++    kernels = types.SimpleNamespace(
++        **{name: getattr(native, name, globals()[name]) for name in NATIVE_TWINS}
++    )
++    if native is not None and qhull:
++        for name in ("rasterize", "slim_reparameterize"):
++            twin = getattr(kernels, name)
++            setattr(kernels, name, functools.partial(twin, qhull=True))
++    return kernels
++
+ 
+ @dataclasses.dataclass(frozen=True, slots=True)
+ class Crossing:
+@@ -2446,19 +2489,19 @@ def is_complete_tifxyz(path: str | Path) -> bool:
+         return False
+ 
+ 
+-def _collect_trimmed_surface(grower, args, *, min_points: int = 0):
++def _collect_trimmed_surface(grower, args, kernels, *, min_points: int = 0):
+     """Collect the currently published surface and apply all point trims."""
+     uv, xyz, track_ids, arcs = grower.surface_points_arcs()
+     if len(uv) < min_points:
+         raise ValueError(f"only {len(uv)} surface points grown")
+-    keep = trim_offsheet_points(
++    keep = kernels.trim_offsheet_points(
+         uv,
+         xyz,
+         track_ids,
+         residual_tol=max(6.0, args.gate_tol),
+     )
+-    keep &= z_consistency_trim(uv, xyz, track_ids)
+-    keep &= irls_trim(uv, xyz)
++    keep &= kernels.z_consistency_trim(uv, xyz, track_ids)
++    keep &= kernels.irls_trim(uv, xyz)
+     return uv, xyz, track_ids, arcs, keep
+ 
+ 
+@@ -2477,7 +2520,8 @@ def process_seed(seed, out, args, tracks, crossings) -> dict:
+         stage_start = now
+ 
+     try:
+-        grower = GraphLatticeGrower(
++        kernels = _kernels(qhull=args.qhull_triangulation)
++        grower = kernels.GraphLatticeGrower(
+             tracks,
+             crossings,
+             uv_radius=size_cm2_to_uv_radius(args.max_size),
+@@ -2503,7 +2547,7 @@ def process_seed(seed, out, args, tracks, crossings) -> dict:
+         refine = grower.refine_uv()
+         stage("refine_uv")
+         uv, xyz, track_ids, arcs, keep = _collect_trimmed_surface(
+-            grower, args, min_points=64
++            grower, args, kernels, min_points=64
+         )
+         if SPAN_VERIFY_TOL > 0 and keep.any():
+             unpublished = grower.verify_published_windows(
+@@ -2513,7 +2557,7 @@ def process_seed(seed, out, args, tracks, crossings) -> dict:
+                 tol=SPAN_VERIFY_TOL,
+             )
+             if unpublished:
+-                uv, xyz, track_ids, arcs, keep = _collect_trimmed_surface(grower, args)
++                uv, xyz, track_ids, arcs, keep = _collect_trimmed_surface(grower, args, kernels)
+         gap_published = 0
+         if LATTICE_GAP_PUBLISH_TOL > 0 and keep.any():
+             gap_published = grower.publish_consensus_gaps(
+@@ -2521,7 +2565,7 @@ def process_seed(seed, out, args, tracks, crossings) -> dict:
+             )
+             if gap_published:
+                 # re-collect (new spans publish new points) and re-trim
+-                uv, xyz, track_ids, arcs, keep = _collect_trimmed_surface(grower, args)
++                uv, xyz, track_ids, arcs, keep = _collect_trimmed_surface(grower, args, kernels)
+         stage("trim_and_publish")
+         uv_out, xyz_out = uv[keep], xyz[keep]
+         kept_arcs = {}
+@@ -2542,7 +2586,7 @@ def process_seed(seed, out, args, tracks, crossings) -> dict:
+             uv_out = np.concatenate([uv_out, fill_uv])
+             xyz_out = np.concatenate([xyz_out, fill_xyz])
+         stage("fill")
+-        thickness = sheet_thickness_stats(uv_out, xyz_out)
++        thickness = kernels.sheet_thickness_stats(uv_out, xyz_out)
+         thick_cell_frac = float(thickness["thick_cell_frac"])
+         if (
+             args.max_thick_cell_frac > 0
+@@ -2559,7 +2603,7 @@ def process_seed(seed, out, args, tracks, crossings) -> dict:
+                 ),
+             }
+         query_workers = -1 if args.workers <= 1 else 1
+-        grid, stats = rasterize(
++        grid, stats = kernels.rasterize(
+             uv_out,
+             xyz_out,
+             spacing=args.resample_spacing,
+@@ -2577,8 +2621,8 @@ def process_seed(seed, out, args, tracks, crossings) -> dict:
+         smooth_sigma = max(0.0, 4.0 / args.resample_spacing)
+         fold_normal_sigma = max(0.5, 10.0 / args.resample_spacing)
+         fold_dilate = max(0, int(round(4.0 / args.resample_spacing)))
+-        grid = masked_gaussian_smooth(grid, sigma=smooth_sigma)
+-        grid, mask_stats = mask_folded_cells(
++        grid = kernels.masked_gaussian_smooth(grid, sigma=smooth_sigma)
++        grid, mask_stats = kernels.mask_folded_cells(
+             grid,
+             dilate=fold_dilate,
+             normal_sigma=fold_normal_sigma,
+@@ -2586,7 +2630,7 @@ def process_seed(seed, out, args, tracks, crossings) -> dict:
+         # SLIM historically solved an 8-vx mesh (2-vx raster, decimate 4).
+         # At coarse working spacings, use every raster vertex.
+         slim_decimate = max(1, int(round(8.0 / args.resample_spacing)))
+-        grid, slim_stats = slim_reparameterize(
++        grid, slim_stats = kernels.slim_reparameterize(
+             grid,
+             spacing=args.resample_spacing,
+             decimate=slim_decimate,
+@@ -2934,6 +2978,15 @@ def main(argv=None) -> int:
+         help="grow this many seeds concurrently (default: 1, in-process)",
+     )
+     parser.add_argument("--overwrite", action="store_true")
++    parser.add_argument(
++        "--qhull-triangulation",
++        action="store_true",
++        help=(
++            "make the native module triangulate with Qhull, as the Python "
++            "version always does: slower, but the surface then matches it "
++            "also where four points lie on a circle"
++        ),
++    )
+     args = parser.parse_args(argv)
+     if (args.output is None) == (args.store is None):
+         parser.error("pass exactly one of output and --store")

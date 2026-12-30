@@ -1024,6 +1024,10 @@ private:
             }
             if (int(chain.size()) < MinTrackCells)
                 continue;
+            // villa's tracks start at the end with the smaller z, y, x (98 of 100 do), and its patch grower counts on
+            // neighbours that run the same way: with random directions the patches lose a third of their area.
+            if (zyx(chain.back()) < zyx(chain.front()))
+                std::reverse(chain.begin(), chain.end());
             for (uint32_t cell : chain) {
                 const auto place = zyx(cell);
                 for (int a = 0; a < 3; ++a)
