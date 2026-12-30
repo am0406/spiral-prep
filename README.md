@@ -94,6 +94,7 @@ The coordinates belong to the scans in the table, not to the new scans of Decemb
 ## Limits
 
 - Tested only on Linux (x86-64, Python 3.13), not on a Mac or Windows.
+- villa's track extraction also has a version for newer NVIDIA cards. The engine here was only compared with villa's processor version, so its speed-up is no claim against a graphics card.
 - The track engine has not been run on a whole scroll, only on parts of PHerc. 0826 and PHerc. 0800.
 - Nobody has looked at each patch. A few change to another sheet: about 0.3 to 2 % of the trial patches checked on PHerc. 0211 and PHerc. 0826.
 - Patches smaller than about 0.07 cm² are left out, as in villa's random mode. Patches overlap, so the total area is larger than the surface it covers.
