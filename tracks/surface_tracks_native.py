@@ -7,8 +7,7 @@ in ``cpp/surface_tracks.cpp``, so they are close to Kimimaro's but not identical
 The volume is read in one pass per slab family (``h``, ``vy``, ``vx``) along the family's thin
 axis, so that every chunk is decoded once per pass. Threads decode a layer of chunks into
 bit-packed slabs, trace the slabs that are complete and decode the next layer meanwhile. At most
-two layers of slabs are in memory: 2.4 GB for a scroll of 24000 x 8000 x 8000 voxels in chunks of
-192 with vertical slabs of 4 voxels every 16.
+two layers of slabs are in memory.
 """
 from __future__ import annotations
 
