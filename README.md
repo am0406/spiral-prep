@@ -1,6 +1,6 @@
-# Surface patches for three Grand Prize scrolls, and faster tools to make them
+# Surface patches for two Grand Prize scrolls, and faster tools to make them
 
-The spiral fit unrolls a scroll from small patches of papyrus surface. This repository has patch sets for PHerc. 0800, PHerc. 0826 and PHerc. 0211, and the tool that made them: villa's own patch grower with the slow parts rewritten, 4 to 6 times faster, with the same patches as before. The two steps before it, surface tracks and track crossings, are faster too.
+The spiral fit unrolls a scroll from small patches of papyrus surface. This repository has patch sets for PHerc. 0800 and PHerc. 0826, and the tool that made them: villa's own patch grower with the slow parts rewritten, 4 to 6 times faster, with the same patches as before. The two steps before it, surface tracks and track crossings, are faster too.
 
 **Read this first**
 
@@ -14,7 +14,7 @@ The spiral fit unrolls a scroll from small patches of papyrus surface. This repo
 | PHerc. 0800 | 20250521135224 (8.640 um) | 10,159 | 1,799 cm² | 36 % |
 | PHerc. 0826 | 20250821151701 (9.362 um) | 7,115 | 1,687 cm² | 50 % |
 
-Area counts overlaps more than once. The sets are still growing: each scroll is meant to reach 70 %, and PHerc. 0211 comes last.
+Area counts overlaps more than once. The goal is 70 % for each scroll.
 
 ## How good are they?
 
