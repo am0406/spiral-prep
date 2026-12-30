@@ -5,3 +5,5 @@ zarr>=3
 numcodecs
 nanobind
 libigl
+threadpoolctl
+tifffile

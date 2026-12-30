@@ -5,7 +5,7 @@ Runs villa's grow_track_graph.py (or a drop-in replacement) on random seeds of i
 skips a seed when the patches grown so far already cover most of its track. Stops at a target coverage or a time limit.
 Restarting continues where the last run stopped.
 
-  make_patch_set.py TRACKS.vctracks CROSSINGS.npz OUTDIR --grower .../grow_track_graph.py --workers 4 --target 0.7
+  make_patch_set.py TRACKS.vctracks CROSSINGS.npz OUTDIR --grower .../grow_track_graph.py --workers 4 --target 0.3
 """
 import argparse, glob, json, os, re, subprocess, sys, time
 import numpy as np, cv2
@@ -35,9 +35,9 @@ def covered(T, P, N, S):
 
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter); a.add_argument('tracks'); a.add_argument('crossings'); a.add_argument('out'); a.add_argument('--grower', required=True); a.add_argument('--python', default=sys.executable); a.add_argument('--workers', type=int, default=4)
-    a.add_argument('--target', type=float, default=.7, help='stop when this share of the sheet is covered'); a.add_argument('--hours', type=float, default=1e9); a.add_argument('--batch', type=int, default=600); a.add_argument('--skip-covered', type=float, default=.4, help='skip a seed when more than this share of its track is covered'); a.add_argument('--random-seed', type=int, default=0); a.add_argument('--workers-file', help='read the number of workers from this file before every batch'); a.add_argument('--min-area', type=float, default=80000, help='ignore patches smaller than this many square voxels (villa\'s random mode drops them too)'); a = a.parse_args()
+    a.add_argument('--target', type=float, default=.3, help='stop when this share of the surface tracks (by length) is covered'); a.add_argument('--hours', type=float, default=1e9); a.add_argument('--batch', type=int, default=600); a.add_argument('--skip-covered', type=float, default=.4, help='skip a seed when more than this share of its track is covered'); a.add_argument('--random-seed', type=int, default=0); a.add_argument('--workers-file', help='read the number of workers from this file before every batch'); a.add_argument('--min-area', type=float, default=80000, help='ignore patches smaller than this many square voxels (villa\'s random mode drops them too)'); a = a.parse_args()
     t0 = time.time(); os.makedirs(a.out, exist_ok=True); T = Tracks(a.tracks); L = T.len; k = int(np.ceil(.3 * len(L))); pool = np.flatnonzero(L >= np.partition(L, len(L) - k)[len(L) - k]); rng = np.random.default_rng(a.random_seed); order = rng.permutation(pool)
-    # a fixed random sample of the sheet, by length, to measure coverage
+    # a fixed random sample to measure coverage: tracks are drawn in proportion to their length, so each one counts once
     probe = [T.sample(i) for i in np.random.default_rng(12345).choice(len(L), 4000, p=L / L.sum())]; probe = [x for x in probe if len(x)]
     P, N, have, log, state = [], [], set(), f'{a.out}/grow.log', f'{a.out}/state.json'; pos = json.load(open(state))['pos'] if os.path.exists(state) else 0; small = 0; empty = 0
     while True:
@@ -46,7 +46,7 @@ def main():
             have.add(d)
             if json.load(open(f'{d}/meta.json'))['area_vx2'] < a.min_area: small += 1; continue
             p, n = nodes(d); P.append(p); N.append(n)
-        PP = np.concatenate(P) if P else None; NN = np.concatenate(N) if N else None; tree = cKDTree(PP) if P else None; w = np.array([len(x) for x in probe]); cov = float((covered(tree, PP, NN, probe) * w).sum() / w.sum()); h = (time.time() - t0) / 3600
+        PP = np.concatenate(P) if P else None; NN = np.concatenate(N) if N else None; tree = cKDTree(PP) if P else None; cov = float(covered(tree, PP, NN, probe).mean()); h = (time.time() - t0) / 3600
         print(f'{time.strftime("%H:%M:%S")} patches {len(have) - small} (and {small} too small), seeds looked at {pos} of {len(order)}, share of the sheet covered {cov:.3f}, {h:.2f} h', flush=True)
         if cov >= a.target or h >= a.hours or pos >= len(order): break
         S = []
