@@ -5,7 +5,8 @@
 
 Writes the same file as villa's build_track_crossings.py (checked byte for byte on PHerc. 0009B; all six arrays on PHerc. 0826).
 --z is the slice range that villa writes into the file (its --z-begin / --z-end); leave it out for a file over all slices.
-Needs a C++20 compiler and numpy. The program is compiled once, next to this script.
+A store that was written without its DBM has no signature to pass on; the file then works for growing patches, but villa's fit will
+ask for the DBM.  Needs a C++20 compiler and numpy. The program is compiled once, next to this script.
 """
 import argparse, json, os, subprocess, tempfile
 import numpy as np
@@ -15,7 +16,7 @@ here = os.path.dirname(os.path.abspath(__file__)); exe, src = f'{here}/crossings
 if not os.path.exists(exe) or os.path.getmtime(exe) < os.path.getmtime(src): subprocess.run([a.cxx, '-O3', '-std=c++20', '-pthread', f'-I{a.villa}/vc_object_store/include', src, f'{a.villa}/vc_object_store/src/TrackCrossings.cpp', '-o', exe], check=True)
 with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(a.out))) as t:
     subprocess.run([exe, a.store, t, str(a.threads)], check=True); m = json.load(open(f'{a.store}/metadata.json'))
-    meta = dict(version=1, db_signature=m['source_db_signature'], angle_degrees=30.0, tangent_radius_voxels=12.0, cluster_local_index_radius=4, z_range=a.z)
+    meta = dict(version=1, db_signature=m.get('source_db_signature', []), angle_degrees=30.0, tangent_radius_voxels=12.0, cluster_local_index_radius=4, z_range=a.z)
     if m.get('source_db_digest'): meta['db_digest'] = m['source_db_digest']
     def arr(n, d): f = f'{a.store}/source_ids.u64' if n == 'source_ids' else f'{t}/{n}'; return np.memmap(f, d, 'r') if os.path.getsize(f) else np.empty(0, d)
     with open(a.out + '.part', 'wb') as f: np.savez(f, metadata=np.asarray(json.dumps(meta, sort_keys=True)), **{n: arr(n, d) for n, d in A})

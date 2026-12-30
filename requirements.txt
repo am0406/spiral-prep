@@ -1,0 +1,7 @@
+numpy
+scipy
+opencv-python-headless
+zarr>=3
+numcodecs
+nanobind
+libigl
