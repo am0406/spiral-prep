@@ -7,7 +7,7 @@ The spiral fit unrolls a scroll from small patches of papyrus surface. This repo
 - The patches come from **villa's default grower**. This version is faster, but the method and the settings are villa's.
 - They were **scored against ATLAS-15k patches, which were also made by a program**. The scores compare one set with another. They are not error rates.
 - They have **not been tested in a finished spiral fit** yet. [fit_test/](fit_test/README.md) has a notebook for that, with the rule written before the first run.
-- Each patch is marked **early** or **late**. Early patches were made while less than 30 % of the tracked surface was covered. If you want the safer ones, take only the `early_*` files. The difference is small: 1.9 % (early) against 2.3 % (late) wrong pairs on PHerc. 0800, 3.1 against 3.3 % on PHerc. 0826.
+- Each patch is marked **early** or **late**. Early patches were made while less than 30 % of the tracked surface was covered. If you want the safer ones, take only the `early_*` files. The difference is small: 1.9 % (early) against 2.1 % (late) wrong pairs on PHerc. 0800, 3.1 against 3.3 % on PHerc. 0826.
 - They cover whole scrolls, including the part the team keeps back to judge the 3D ink prize (the highest third of each Grand Prize scroll). **Don't use patches from there to train an ink model for that prize.**
 
 | Scroll | Scan | Patches | Early, late | Area | Tracked surface covered |
@@ -35,9 +35,9 @@ Against the much smaller set that the same authors cleaned, there is no clear di
 | 10 to 20 % | 2.9, 5.4 % | 2.2, 5.9 % |
 | 20 to 30 % | 2.3, 5.4 % | 6.8, 4.6 % |
 | 30 to 40 % | 3.4, 5.5 % | 2.6, 4.6 % |
-| 40 to 50 % | not grown | 3.6, 4.8 % |
+| 40 to 50 % | 2.8, 5.7 % | 3.6, 4.8 % |
 
-PHerc. 0826 was stopped at 50 %: over its last steps the lead was no longer certain (3.2 against 4.6 %, 95 % range of the difference −2.6 to +0.1). PHerc. 0800 still has a clear lead at 40 % (3.4 against 5.5 %, −3.6 to −0.9) and is being grown further.
+PHerc. 0826 was stopped at 50 %: over its last steps the lead was no longer certain (3.2 against 4.6 %, 95 % range of the difference −2.6 to +0.1). PHerc. 0800 keeps its lead: from 40 to 50 % it is 2.8 against 5.7 % (−3.9 to −1.8), as large as at the start. It is grown to 60 % and then scored again.
 
 ![One scan slice of PHerc. 0826 with the patches of three sets drawn on it](pictures/cross_section.png)
 

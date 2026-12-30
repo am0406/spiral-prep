@@ -88,6 +88,7 @@ Against the much smaller set that the same authors cleaned, there is no clear di
 | 10 to 20 % | 2,879 | 2.10 % | 159 | 2.87 % | 5.40 % | −4.00 to −1.05 |
 | 20 to 30 % | 3,023 | 1.63 % | 172 | 2.27 % | 5.39 % | −4.33 to −1.92 |
 | 30 to 40 % | 3,915 | 2.27 % | 211 | 3.35 % | 5.52 % | −3.62 to −0.86 |
+| 40 to 50 % | 5,610 | 2.02 % | 262 | 2.80 % | 5.71 % | −3.94 to −1.84 |
 
 | PHerc. 0826, covered | New patches | Wrong pairs, all places | Shared places | Ours | December 28 | 95 % range of the difference |
 |---|---:|---:|---:|---:|---:|---|
@@ -97,6 +98,6 @@ Against the much smaller set that the same authors cleaned, there is no clear di
 | 30 to 40 % | 1,653 | 2.75 % | 81 | 2.57 % | 4.56 % | −3.74 to −0.42 |
 | 40 to 50 % | 2,149 | 3.68 % | 94 | 3.64 % | 4.76 % | −3.07 to +1.22 |
 
-PHerc. 0826 was stopped at 50 %: over its last steps the lead was no longer certain (3.2 against 4.6 %, 95 % range of the difference −2.6 to +0.1). PHerc. 0800 still has a clear lead at 40 % (3.4 against 5.5 %, −3.6 to −0.9) and is being grown further.
+PHerc. 0826 was stopped at 50 %: over its last steps the lead was no longer certain (3.2 against 4.6 %, 95 % range of the difference −2.6 to +0.1). PHerc. 0800 keeps its lead: from 40 to 50 % it is 2.8 against 5.7 % (−3.9 to −1.8), as large as at the start. It is grown to 60 % and then scored again.
 
 **What wrong pairs are.** In trial patches on PHerc. 0211 (against an area finished by hand) and PHerc. 0826 (against ATLAS), most wrong places were offsets of 6 to 15 voxels inside one sheet, of the patch or of the reference. Real changes to another sheet happened in about 0.3 to 2 % of those patches.
