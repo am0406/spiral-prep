@@ -2,6 +2,20 @@
 
 Everything ran on Linux with 4 processor cores, 15 GB of memory and no graphics card, on real scroll data. "villa" is [ScrollPrize/villa](https://github.com/ScrollPrize/villa) at commit 583a11a; the scripts named here did not change up to 521da2e (main on December 30, 2026). **Nothing here has been built or run on a Mac yet.**
 
+## Surface tracks
+
+`tracks/extract_tracks.py` makes surface tracks from a surface prediction on the processor, like villa's `extract_surface_tracks.py`, with its own skeleton code instead of Kimimaro. The files have the same format, but **the tracks are not identical to villa's.**
+
+| PHerc. 0826, one thread | villa | here | |
+|---|---:|---:|---|
+| 8 horizontal slabs | 103.7 s | 5.2 s | 20x faster |
+| 8 vertical slabs | 77.6 s | 9.3 s | 8.4x faster |
+| every 16th slab of 1,920 slices, with reading the data | 640 s of processor time, 1.65 GB | 111 s, 0.19 GB | 5.8x faster |
+
+**How different?** With the same input and settings, about 90 to 93 % of the tracks are the same point for point, and the totals differ by less than 0.6 %. From the same 1,000 starting tracks, villa's grower makes 218 patches with villa's tracks and 216 with these. The ratio of their areas is 1.004 (95 % range 0.994 to 1.013), and they lie 0.02 voxel apart (median). Compared with the tracks the team published, whose slabs lie at another depth, the area ratio from 519 shared starting tracks is 0.92 (0.81 to 1.04).
+
+**Not tested:** a whole scroll, macOS, and villa's graphics-card path.
+
 ## Crossings
 
 PHerc. 0009B, whole scroll, 38 million track points, 4 threads:
@@ -33,18 +47,37 @@ Processor time gives the same factors. Other programs ran on the machine at the 
 
 ## Quality of the patches
 
-**The measure.** `patch_sets/compare/pairs.py` takes two points of one patch, 30 to 160 voxels apart, that lie straight above one patch of ATLAS-15k. The first point lies on the ATLAS patch. The pair is wrong if the height of the second differs by more than 12 voxels (0.11 mm), which is what happens when a patch changes to the next sheet. The definition is the one that the [traced sheets of December 28](https://huggingface.co/datasets/ROSSAAT/herculaneum-traced-sheets) give for their own check; the code is mine. ATLAS patches were also made by a program and have mistakes too, so the percentages compare sets and are not error rates.
+**The measure.** `patch_sets/compare/pairs.py` takes two points of one patch, 30 to 160 voxels apart, that lie straight above one patch of ATLAS-15k. The first point lies on the ATLAS patch. The pair is wrong if the height of the second differs by more than 12 voxels (about 0.1 mm), which is what happens when a patch changes to the next sheet. The definition is the one that the [traced sheets of December 28](https://huggingface.co/datasets/ROSSAAT/herculaneum-traced-sheets) give for their own check; the code is mine. ATLAS patches were also made by a program and have mistakes too, so the percentages compare sets and are not error rates.
 
 **The control.** With half of each patch moved by 12 to 25 voxels on purpose, the measure finds 27.1 % wrong pairs.
 
-Each set is compared with ATLAS-15k patches, which were also made by a program. Two points of one patch that lie above the same ATLAS patch should have the same height. If the heights differ by more than 12 voxels (0.11 mm), the pair counts as wrong.
+**PHerc. 0800, the one-time test.** The rule was written and pushed before the ATLAS patches of this scroll were opened: all patches of at least 80,000 square voxels that existed at that moment (6,884 patches, 27 % of the sheet covered), at least 100 ATLAS patches reached by both sets, and the upper end of the 95 % range of the difference below 0. Passed: 2.8 against 5.2 % at 368 places, 95 % range of the difference −3.3 to −1.6 points.
 
-| PHerc. 0826 | Wrong pairs | 95 % range |
-|---|---:|---|
-| These patches | 3.2 % | 2.5 to 3.8 |
-| [Traced sheets of December 28](https://huggingface.co/datasets/ROSSAAT/herculaneum-traced-sheets), all | 4.8 % | 4.1 to 5.4 |
-| The same, cleaned by their authors (far fewer) | 3.5 % | 2.5 to 4.5 |
+| PHerc. 0800 | Wrong pairs | 95 % range | ATLAS patches reached |
+|---|---:|---|---:|
+| These patches | 1.82 % | 1.49 to 2.15 | 1124 |
+| Traced sheets of December 28, all | 4.63 % | 4.22 to 5.03 | 1899 |
+| The same, cleaned by their authors | 3.62 % | 3.01 to 4.25 | 784 |
+| These patches, half of each moved on purpose | 25.71 % | 24.75 to 26.69 | 1366 |
+| Patches from the new track engine (three bands only) | 1.76 % | 1.41 to 2.12 | 1026 |
 
-At the places that both reach, these patches have fewer wrong pairs than all their sheets (3.7 against 5.3 %). Against their cleaned set there is no clear difference. This scroll was used while building. A one-time test on PHerc. 0800, by a rule written before its ATLAS patches are opened, has not run yet.
+**PHerc. 0826, used while building.** 3.7 against 5.3 % at 233 places, 95 % range of the difference −2.8 to −0.4 points.
 
-**What wrong pairs are.** On PHerc. 0211 and 0826 I looked at where the wrong places lie. Most are offsets inside one sheet of 6 to 15 voxels, of the patch or of the reference. Real changes to another sheet happen in about 0.3 to 2 % of the patches.
+| PHerc. 0826 | Wrong pairs | 95 % range | ATLAS patches reached |
+|---|---:|---|---:|
+| These patches | 3.16 % | 2.54 to 3.82 | 432 |
+| Traced sheets of December 28, all | 4.75 % | 4.10 to 5.43 | 581 |
+| The same, cleaned by their authors | 3.46 % | 2.50 to 4.51 | 223 |
+| These patches, half of each moved on purpose | 27.08 % | 25.75 to 28.45 | 461 |
+
+Against the much smaller set that the same authors cleaned, there is no clear difference on either scroll (3.1 against 4.9 % and 5.0 against 3.7 %).
+
+**The track engine, same opening.** Patches from its own tracks, z 8064 to 13824 of PHerc. 0800, the same condition: passed, 2.4 against 5.0 % at 361 places, 95 % range of the difference −3.5 to −1.8 points.
+
+**One thing went wrong during the test.** Scoring all the sheets of December 28 needed more memory than this machine has, and stopped without a number. It was scored again with `patch_sets/compare/pairs_lean.py`, which keeps the points on disk. On two parts that had already finished it gives the same values, all of them.
+
+**Inside the set.** villa's own overlap check (`vc_object_links --link-surface-overlaps`) links 4,710 overlapping pairs of the PHerc. 0826 patches and rejects 156 pairs (3 %) because they conflict.
+
+Later patches fill the harder places, so the share of wrong pairs grows with coverage: on PHerc. 0826, in the order they were made and in six equal parts, 1.95, 2.72, 4.36, 3.23, 2.43 and 4.40 %.
+
+**What wrong pairs are.** In trial patches on PHerc. 0211 (against an area finished by hand) and PHerc. 0826 (against ATLAS), most wrong places were offsets of 6 to 15 voxels inside one sheet, of the patch or of the reference. Real changes to another sheet happened in about 0.3 to 2 % of those patches.
