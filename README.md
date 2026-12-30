@@ -12,7 +12,7 @@ The spiral fit unrolls a scroll from small patches of papyrus surface. This repo
 
 | Scroll | Scan | Patches | Early, late | Area | Tracked surface covered |
 |---|---|---:|---:|---:|---:|
-| PHerc. 0800 | 20250521135224 (8.640 um) | 15,776 | 7,990, 7,786 | 2,690 cm² | 48 % |
+| PHerc. 0800 | 20250521135224 (8.640 um) | 16,604 | 7,990, 8,614 | 2,810 cm² | 48 % |
 | PHerc. 0826 | 20250821151701 (9.362 um) | 7,115 | 3,313, 3,802 | 1,687 cm² | 50 % |
 
 Area counts overlaps more than once. Early = made while less than 30 % was covered.
