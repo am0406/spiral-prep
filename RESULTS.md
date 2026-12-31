@@ -2,13 +2,15 @@
 
 Speed and memory are in [BENCHMARKS.md](BENCHMARKS.md), with the full commands. This page is about the output.
 
-Everything ran on Linux with 4 processor cores, 15 GB of memory and no graphics card, on real scroll data. "villa" is [ScrollPrize/villa](https://github.com/ScrollPrize/villa) at commit 583a11a; the scripts named here did not change up to 521da2e (main on December 30, 2026). **Nothing here has been built or run on a Mac yet.** It does build with clang and libc++, the C++ library that Macs use, and gives the same results there.
+Except for the Mac test below, everything ran on Linux with 4 processor cores, 15 GB of memory and no graphics card, on real scroll data. "villa" is [ScrollPrize/villa](https://github.com/ScrollPrize/villa) at commit 583a11a; the scripts named here did not change up to 521da2e (main on December 30, 2026). On Linux the code also builds with clang and libc++, the C++ library that Macs use, and gives the same results.
+
+**On a Mac** (MacBook Air M4) only the example in `try/` was run, against villa's results from Linux. The crossings are the same byte for byte, 39 of 39 patches have the same outline, and 89.6 % of the tracks are the same. The largest difference in the patches is 0.00244 voxel. With `--qhull-triangulation` it is 0.000977 voxel, so that option gives an exact match only on Linux.
 
 ## Patch growing
 
 `patch_grower/` is villa's `grow_track_graph.py` with its slow parts in C++. The same change as a patch for villa is `villa_patches/patch_grower.patch`; it applies to 583a11a and to 521da2e.
 
-**Same patches.** On 505 seeds of PHerc. 0826 every seed gets the same decision (292 patches, 213 not written, with the same reasons), and all 292 patches have the same shape and outline. 126 are the same byte for byte. In the others the points move by a median of 0 and by 0.146 voxel at most. The reason is points that lie on one circle: two triangulations are then correct, and the C++ code may pick the other one. On PHerc. 0800 all 107 patches have the same outline and no point moves more than 0.02 voxel. With `--qhull-triangulation` all 292 patches are the same byte for byte.
+**Same patches.** On 505 seeds of PHerc. 0826 every seed gets the same decision (292 patches, 213 not written, with the same reasons), and all 292 patches have the same shape and outline. 126 are the same byte for byte. In the others the points move by a median of 0 and by 0.146 voxel at most. The reason is points that lie on one circle: two triangulations are then correct, and the C++ code may pick the other one. On PHerc. 0800 all 107 patches have the same outline and no point moves more than 0.02 voxel. With `--qhull-triangulation` all 292 patches are the same byte for byte (on Linux).
 
 **What is unchanged.** The SLIM solver of the `igl` package, which now takes most of the time.
 
@@ -28,7 +30,7 @@ What changed: villa puts all points into one sorted table on disk. This program 
 
 On a small test piece, villa's grower makes 218 patches with villa's tracks and 216 with these, from the same 1,000 starting tracks. The ratio of their areas is 1.004 (95 % range 0.994 to 1.013), and they lie 0.02 voxel apart (median). All of those patches are small (under 80,000 square voxels). Compared with the tracks the team published, whose slabs lie at another depth, the area ratio from 519 shared starting tracks is 0.92 (0.81 to 1.04).
 
-**Not tested:** a whole scroll, macOS, and villa's graphics-card path.
+**Not tested:** a whole scroll, and villa's graphics-card path.
 
 ## Patch sets (experimental)
 
