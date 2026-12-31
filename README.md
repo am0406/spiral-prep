@@ -18,7 +18,7 @@ Before a spiral fit can unroll a scroll, villa finds surface tracks, works out w
 | `build_track_crossings.py`, the team's tracks of PHerc. 0009B (38 million points), 4 cores | 4.6 s, 1.25 GB | **1.9 s**, 0.49 GB | Yes, the team's file byte for byte |
 | `extract_surface_tracks.py` on the processor, 192 slices of PHerc. 0826, 4 cores | 282 s, 4.21 GB | **37.5 s**, 0.50 GB | **No.** About 86 % of the tracks are identical (76 to 90 % on other pieces) |
 
-With `--qhull-triangulation` every coordinate of the grower's patches is the same too, but only on Linux: on a Mac the largest difference was 0.000977 voxel. With this option the example is 2.9 times faster (Codex) or 2.7 times (my own runs). [BENCHMARKS.md](BENCHMARKS.md) has the full command, the inputs, the limits and each run's time for every number (for Codex's test only the medians, as it reported them). [RESULTS.md](RESULTS.md) says how the output was checked. `villa_patches/patch_grower.patch` is the grower as a patch for villa.
+With `--qhull-triangulation` the grower's patches are exact on Linux: every coordinate is the same. On a Mac they are not quite exact: 37 of 39 are, and the largest difference is 0.000977 voxel. With this option the example is 2.9 times faster (Codex) or 2.7 times (my own runs). [BENCHMARKS.md](BENCHMARKS.md) has the full command, the inputs, the limits and each run's time for every number (for Codex's test only the medians, as it reported them). [RESULTS.md](RESULTS.md) says how the output was checked. `villa_patches/patch_grower.patch` is the grower as a patch for villa.
 
 ## Run them
 
@@ -39,7 +39,7 @@ The team publishes tracks for many scrolls at `dl.ash2txt.org/datasets/spiral_da
 ## Limits
 
 - Tested on Linux (x86-64, Python 3.11 to 3.14, gcc and clang), not on Windows. My own times are all from Linux.
-- On a Mac (my MacBook Air M4) only the example in this repository was run, against villa's results from Linux. The crossings are the same byte for byte, 39 of 39 patches have the same outline with no point more than 0.00244 voxel away, and 89.6 % of the tracks are the same.
+- On a Mac (my MacBook Air M4) only the example in this repository was run, against villa's results from Linux. Only the output was checked there, not the speed. The crossings are exact, byte for byte. The patches are not exact: 39 of 39 have the same outline, and the largest difference is 0.00244 voxel. 89.6 % of the tracks are the same.
 - The grower makes the same patches as villa's default grower, good and bad ones.
 - The track engine has only run on parts of PHerc. 0800, 0826 and 1203, not on a whole scroll.
 - villa's track extraction also has a version for newer NVIDIA cards. The engine was only compared with the processor version.

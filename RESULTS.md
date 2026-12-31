@@ -4,7 +4,7 @@ Speed and memory are in [BENCHMARKS.md](BENCHMARKS.md), with the full commands. 
 
 Except for the Mac test below, everything ran on Linux with 4 processor cores, 15 GB of memory and no graphics card, on real scroll data. "villa" is [ScrollPrize/villa](https://github.com/ScrollPrize/villa) at commit 583a11a; the scripts named here did not change up to 521da2e (main on December 30, 2026). On Linux the code also builds with clang and libc++, the C++ library that Macs use, and gives the same results.
 
-**On a Mac** (MacBook Air M4) only the example in `try/` was run, against villa's results from Linux. The crossings are the same byte for byte, 39 of 39 patches have the same outline, and 89.6 % of the tracks are the same. The largest difference in the patches is 0.00244 voxel. With `--qhull-triangulation` it is 0.000977 voxel, so that option gives an exact match only on Linux.
+**On a Mac** (MacBook Air M4) only the example in `try/` was run, against villa's results from Linux. Only the output was checked there, not the speed. The crossings are exact, byte for byte, and 89.6 % of the tracks are the same. The patches are not exact: 39 of 39 have the same outline, and the largest difference is 0.00244 voxel. With `--qhull-triangulation`, which is exact on Linux, 37 of 39 are exact on the Mac, and the largest difference is 0.000977 voxel.
 
 ## Patch growing
 
