@@ -4,6 +4,10 @@ Before a spiral fit can unroll a scroll, villa finds surface tracks, works out w
 
 **The patch grower is 4.25 times faster on the example in this repository, with the same outlines and no point more than 0.0025 voxel away.** Another AI (Codex) measured this separately: 60 starts on one processor core, median of three runs each, 17.40 s with villa and 4.10 s here. In my own runs of the same test it is 4.0 times.
 
+![Bar chart of the times in BENCHMARKS.md, villa today and here, for patch growing, track crossings and surface tracks](images/times.png)
+
+![The same small area of one slice of PHerc. 0826, twice, with the patches drawn on the scan as lines: from villa's grower on the left, from the grower here on the right. The lines are in the same places.](images/same_patches.png)
+
 | villa's script | villa today | Here | Same output? |
 |---|---:|---:|---|
 | `grow_track_graph.py`, the example, 60 starts, one core (Codex) | 17.4 s | **4.1 s** | Same outlines. No point moves more than 0.0025 voxel |
